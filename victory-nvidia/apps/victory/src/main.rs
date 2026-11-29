@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#![cfg_attr(all(windows, feature = "wtf-launcher"), windows_subsystem = "windows")]
+
 mod census;
 mod inspect;
 #[cfg(windows)]
@@ -14,6 +16,8 @@ mod shader;
 mod translate;
 #[cfg(windows)]
 mod warm;
+#[cfg(all(windows, feature = "wtf-launcher"))]
+mod wtf_launcher;
 
 use std::path::PathBuf;
 
@@ -206,8 +210,14 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
-    // Started with nothing after its name (a double click): play.
+    // The standalone Windows build opens its launcher when double-clicked.
     let bare = std::env::args_os().len() == 1;
+    #[cfg(all(windows, feature = "wtf-launcher"))]
+    if bare {
+        return wtf_launcher::launch();
+    }
+    #[cfg(all(windows, feature = "wtf-launcher"))]
+    wtf_launcher::attach_cli_console();
     let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
@@ -280,6 +290,8 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            #[cfg(all(windows, feature = "wtf-launcher"))]
+            wtf_launcher::join_game_job()?;
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }

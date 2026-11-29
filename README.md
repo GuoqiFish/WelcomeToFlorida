@@ -1,6 +1,22 @@
 # WelcomeToFlorida
 
-在 Windows x64 上用 Kelvaroq CLI 运行 Xbox Series 游戏。当前 NVIDIA 实机验证使用 VIctory-NVIDIA 后端和 Series S 配置，仓库也提供基于 cool_fox 的启动方式。
+在 Windows x64 上运行 Xbox Series 游戏，提供单文件启动器和 Kelvaroq CLI 启动方式。当前 NVIDIA 实机验证使用 VIctory-NVIDIA 后端和 Series S 配置，仓库也提供基于 cool_fox 的启动方式。
+
+## 单文件启动器
+
+将 `WelcomeToFlorida.exe` 放到游戏根目录，与 `game_scarlett_master.exe` 同级。双击打开启动器，点击「启动游戏」。默认采用 `PlayWithSave.ps1` 的 Series S 配置，720p 内部渲染，DLSS Quality 输出 1080p，关闭帧生成。游戏进度和游戏内设置共用 `%LOCALAPPDATA%\WTFVI\Data`，着色器和管线缓存使用 `%LOCALAPPDATA%\WelcomeToFlorida\nvidia\cache`。
+
+「配置」可以修改游戏、存档、缓存和 Streamline 目录，也可切换到游戏原生 FidelityFX 超分辨率。修改后点击「保存配置」。Streamline 目录留空会优先使用本机已有的组件，缺失时从 NVIDIA 下载 Streamline 2.14.16 和 DLSS。
+
+「打开日志目录」会打开 `%LOCALAPPDATA%\WelcomeToFlorida\logs`。每次启动会创建一个会话目录，记录启动配置、游戏和渲染输出、Streamline、下载及崩溃文本。「导出日志 ZIP」可将这些会话的文本日志打包，选好保存位置后即可把 ZIP 发给项目维护者。日志可能含本机目录名和设备型号，可先打开检查。
+
+本地构建需要 Rustup、MSVC C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
+
+```powershell
+.\Build-Launcher.ps1
+```
+
+生成文件在 `victory-nvidia\target\wtf-launcher\WelcomeToFlorida.exe`。可用 `-OutputDirectory` 更改输出位置。二进制分发适用 VIctory-NVIDIA 及所含组件的条款。BCPack 表的授权例外见 [许可证说明](LICENSE-NOTICES.md)。
 
 ## 构建和启动
 
@@ -10,7 +26,7 @@
 
 ### VIctory-NVIDIA（Series S 与 DLSS）
 
-**日常游玩请使用 [`PlayWithSave.ps1`](PlayWithSave.ps1)。** 游戏进度和游戏内设置默认保存在 `%LOCALAPPDATA%\WTFVI\Data`。每次用同一个数据目录启动即可继续游玩。
+**PowerShell 启动请使用 [`PlayWithSave.ps1`](PlayWithSave.ps1)。** 游戏进度和游戏内设置默认保存在 `%LOCALAPPDATA%\WTFVI\Data`。每次用同一个数据目录启动即可继续游玩。
 
 首次使用时，在仓库根目录打开 PowerShell，构建后端并下载 Streamline `2.14.16`。
 

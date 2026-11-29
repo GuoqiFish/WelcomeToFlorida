@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 /// The title's executable, looked for beside this program.
-const GAME: &str = "game_scarlett_master.exe";
+pub(crate) const GAME: &str = "game_scarlett_master.exe";
 
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
@@ -235,7 +235,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
-fn stamp(seconds: u64) -> String {
+pub(crate) fn stamp(seconds: u64) -> String {
     let (days, rest) = (seconds / 86_400, seconds % 86_400);
     // (Howard Hinnant's civil-from-days.)
     let z = days as i64 + 719_468;
@@ -271,21 +271,37 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 }
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
-fn fetch(to: &Path) -> Result<()> {
+pub(crate) fn fetch(to: &Path, log: Option<&std::fs::File>) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-    let script = to.join("get-nvidia-sdks.ps1");
-    std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+    let script = to.join(format!("get-nvidia-sdks-{}.ps1", std::process::id()));
+    let powershell = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .context("cannot locate Windows PowerShell (SystemRoot is unset)")?
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = std::process::Command::new(powershell);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
         .arg("-To")
-        .arg(to)
-        .status()
-        .context("starting Windows PowerShell")?;
+        .arg(to);
+    if let Some(log) = log {
+        command
+            .arg("-DlssOnly")
+            .current_dir(to)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?);
+    }
+    std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
+    let status = command.status();
     let _ = std::fs::remove_file(&script);
     anyhow::ensure!(
-        status.success() && has_streamline(&to.join("Streamline").join("bin").join("x64")),
-        "NVIDIA's files did not arrive (see above); the title runs without DLSS and frame generation"
+        status.context("starting Windows PowerShell")?.success()
+            && has_streamline(&to.join("Streamline").join("bin").join("x64")),
+        "NVIDIA's files did not arrive (see download output above)"
     );
     Ok(())
 }
@@ -294,7 +310,7 @@ fn fetch(to: &Path) -> Result<()> {
 pub(crate) fn get_dlss() -> Result<()> {
     let to = nvidia_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
-    fetch(&to)
+    fetch(&to, None)
 }
 
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
@@ -315,8 +331,8 @@ fn offer_dlss() {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `victory get-dlss` fetches them\r\n");
         println!("Not downloaded. `victory get-dlss` does it later; the title runs with its own upscaling.");
-    } else if let Err(e) = fetch(&to) {
-        println!("{e:#}");
+    } else if let Err(e) = fetch(&to, None) {
+        println!("{e:#}; the title runs without DLSS and frame generation.");
     }
 }
 

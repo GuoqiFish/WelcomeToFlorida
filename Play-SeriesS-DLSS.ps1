@@ -41,60 +41,11 @@ if (!$WarmCache) {
     $StreamlineDirectory = (Resolve-Path -LiteralPath $StreamlineDirectory).ProviderPath
 }
 
-# Keep the settings from the measured 1080p Series S profile together with the launcher.
-$profile = @{
-    VICTORY_DATA_DIR = $data
-    VICTORY_CACHE_DIR = $cache
-    VICTORY_STREAMLINE_DIR = $StreamlineDirectory
-    VICTORY_DISPLAY_MODE = '1920x1080'
-    VICTORY_WINDOW_MAX = '1920x1080'
-    VICTORY_DLSS = '1'
-    VICTORY_DLSS_MODE = 'quality'
-    VICTORY_FRAMEGEN = '0'
-    VICTORY_STREAMLINE_PRESENT = '1'
-    VICTORY_LOG = 'warn,title=info,victory_gpu::host=info,victory_gpu::streamline=info,victory_gpu::dxgi=info,victory_gpu::pipeline::library=info,victory_hle::modules::fidelityfx=info,victory_hle::modules::gameinput=info'
-    VICTORY_BVH_BUILDER = '0'
-    VICTORY_D3D12_DRED = 'faults'
-    VICTORY_PIPELINE_BOOK = '1'
-    VICTORY_THIN = '1'
-    VICTORY_JOIN_PARTS = '8'
-    VICTORY_RELAY = '2'
-    VICTORY_RELAY_COPY = '1'
-    VICTORY_WIDE_BACK = '1'
-    VICTORY_CARD_REHASH_RUNS = '1'
-    VICTORY_JOIN_COPIES = '1'
-    VICTORY_CARD_STEPS = '2'
-    VICTORY_CARD_AWAKE = '1'
-    VICTORY_CARD_BUFFERS_MIN_KB = '64'
-    VICTORY_INDIRECT_WINDOW = '1'
-    VICTORY_INDIRECT_BATCH = '2'
-    VICTORY_UPLOAD_AHEAD = '1'
-    VICTORY_SHOW_AFTER = '1'
-    VICTORY_MAP_THREADS = '1'
-    VICTORY_WC_NO_BACK = '1'
-    VICTORY_WC_NO_BACK_MIN_KB = '1024'
-    VICTORY_SOFT_VIEWS = 'copies'
-    VICTORY_TEXTURE_POOL = '1'
-    VICTORY_RIPE_BLOCKS = '0'
-    VICTORY_TEXTURE_NO_WAIT = '1'
-    VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '16'
-    VICTORY_LEVELS_ON_DEMAND = '0'
-    VICTORY_PRELUDE_UPLOADS = '1'
-    VICTORY_SHOW_NEW_LATER = '1'
-    VICTORY_POOL_SMALL = '0'
-    VICTORY_TABLED_REREAD = '1'
-    VICTORY_QUEUE_HOST_TEXTURES = '0'
-    VICTORY_HEAP_SYNC_FIRST = '1'
-    VICTORY_SYNC_IN_PLACE = '1'
-    VICTORY_SPANS_QUICK = '1'
-    VICTORY_SYNC_FINE = '1'
-    VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
-    VICTORY_AMBIENT = '0.8'
-    VICTORY_AMBIENT_AIR = '1.5'
-    VICTORY_AMBIENT_SPECULAR = '1'
-    VICTORY_EARLY_DEPTH = '1'
-}
+$profilePath = Join-Path $PSScriptRoot 'victory-nvidia/scripts/wtf-series-s-dlss.txt'
+$profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-StringData
+$profile['VICTORY_DATA_DIR'] = $data
+$profile['VICTORY_CACHE_DIR'] = $cache
+$profile['VICTORY_STREAMLINE_DIR'] = $StreamlineDirectory
 
 $launch = [Diagnostics.ProcessStartInfo]::new()
 $launch.UseShellExecute = $false

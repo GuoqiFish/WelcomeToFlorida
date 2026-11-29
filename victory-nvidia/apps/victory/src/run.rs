@@ -51,6 +51,9 @@ pub fn run(
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     if execute {
+        if let Some(path) = std::env::var_os("VICTORY_CRASH_LOG").filter(|path| !path.is_empty()) {
+            victory_loader::log_crashes_to(path.into());
+        }
         check_cpu_features()?;
     }
     // A title that relaunched itself: the old process must be gone first.
@@ -297,6 +300,10 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    #[cfg(feature = "wtf-launcher")]
+    if std::env::var_os("WTF_LAUNCHER_GAME_JOB").is_some() {
+        anyhow::ensure!(code == 0, "title main returned {code:#x}");
+    }
     Ok(())
 }
 

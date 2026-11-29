@@ -6,7 +6,8 @@
 param(
     [string]$StreamlineTag = 'v2.14.16',
     # Another folder for them than nvidia-sdk here (`victory get-dlss` names one under %LOCALAPPDATA%\victory).
-    [string]$To = ''
+    [string]$To = '',
+    [switch]$DlssOnly
 )
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -14,25 +15,29 @@ $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot 
 $sl = Join-Path $sdk 'Streamline'
 $bin = Join-Path $sl 'bin\x64'
 # What is loaded when the game runs: Streamline's interposer and plugins, DLSS and the frame generation model.
-$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll'
+$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'nvngx_dlss.dll'
+if (!$DlssOnly) { $dlls += 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll' }
 
-# One file from a URL, with curl's progress line where Windows has curl (it has since Windows 10 1803).
+# One file from a URL using the Windows copy of curl when available.
 function Get-File([string]$Url, [string]$To) {
     New-Item -ItemType Directory -Force (Split-Path $To) | Out-Null
     $part = "$To.part"
-    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
-        if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw "could not get $Url" }
+    $curl = Join-Path ([Environment]::SystemDirectory) 'curl.exe'
+    if (Test-Path -LiteralPath $curl -PathType Leaf) {
+        & $curl --location --fail --silent --show-error --connect-timeout 30 --max-time 600 --output $part $Url
+        if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue; throw "could not get $Url" }
     } else {
-        Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -ErrorAction Stop
+        Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -TimeoutSec 600 -ErrorAction Stop
     }
-    Move-Item $part $To -Force
+    Move-Item -LiteralPath $part -Destination $To -Force -ErrorAction Stop
 }
 
 # Bytes first..last of a URL.
 function Get-Range([string]$Url, [long]$First, [long]$Last) {
     $q = [Net.HttpWebRequest]::Create($Url)
     $q.UserAgent = 'get-nvidia-sdks'
+    $q.Timeout = 30000
+    $q.ReadWriteTimeout = 30000
     $q.AddRange($First, $Last)
     $r = $q.GetResponse()
     try {
@@ -48,7 +53,7 @@ function Get-Range([string]$Url, [long]$First, [long]$Last) {
 # Each goes into $Into under the part of its path after the SDK's top folder.
 function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
     # Where the file really is (the download address redirects), and how long it is.
-    $h = [Net.HttpWebRequest]::Create($Url); $h.Method = 'HEAD'; $h.UserAgent = 'get-nvidia-sdks'
+    $h = [Net.HttpWebRequest]::Create($Url); $h.Method = 'HEAD'; $h.UserAgent = 'get-nvidia-sdks'; $h.Timeout = 30000
     $r = $h.GetResponse(); $real = $r.ResponseUri.AbsoluteUri; $length = $r.ContentLength; $r.Close()
     $tailLen = [Math]::Min($length, 2MB)
     $tail = Get-Range $real ($length - $tailLen) ($length - 1)
@@ -92,15 +97,18 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
         $rel = ($name -replace '^.*?(?=(bin/x64/|license\.txt$))', '') -replace '/', '\'
         $to = Join-Path $Into $rel
         New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
-        [IO.File]::WriteAllBytes($to, $out.ToArray())
+        $part = "$to.part"
+        [IO.File]::WriteAllBytes($part, $out.ToArray())
+        Move-Item -LiteralPath $part -Destination $to -Force -ErrorAction Stop
         Write-Host ("  {0}  {1:N1} MB" -f $rel, ($size / 1MB))
         $got++
     }
     $got
 }
 
-Write-Host "NVIDIA Streamline $StreamlineTag with DLSS and frame generation, from github.com/NVIDIA-RTX/Streamline (about 70 MB):"
-$missing = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
+$features = if ($DlssOnly) { 'DLSS' } else { 'DLSS and frame generation' }
+Write-Host "NVIDIA Streamline $StreamlineTag with $features, from github.com/NVIDIA-RTX/Streamline."
+$missing = @($dlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bin $_) -PathType Leaf) })
 if (-not $missing) {
     Write-Host "  all there already: $bin"
 } else {
@@ -109,28 +117,28 @@ if (-not $missing) {
     $want = "(^|/)bin/x64/($names|[^/]*license[^/]*\.txt)$|^([^/]+/)?license\.txt$"
     try { [void](Get-FromZip $url $want $sl) }
     catch { Write-Host "  Taking the files out of the archive in place did not work ($($_.Exception.Message))." }
-    if (@($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })) {
+    if (@($dlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bin $_) -PathType Leaf) })) {
         # The whole archive then (263 MB).
         Write-Host '  Getting the whole archive instead (263 MB) ...'
         $zip = Join-Path $sdk "streamline-sdk-$StreamlineTag.zip"
         Get-File $url $zip
         $into = Join-Path $sdk 'streamline-unpacked'
-        Expand-Archive -Path $zip -DestinationPath $into -Force -ErrorAction Stop
-        $found = Get-ChildItem $into -Recurse -Filter 'sl.interposer.dll' |
+        Expand-Archive -LiteralPath $zip -DestinationPath $into -Force -ErrorAction Stop
+        $found = Get-ChildItem -LiteralPath $into -Recurse -Filter 'sl.interposer.dll' |
             Where-Object { $_.FullName -match '\\bin\\x64\\sl\.interposer\.dll$' -and $_.FullName -notmatch '\\development\\' } |
             Select-Object -First 1
         if (-not $found) { throw 'The Streamline archive has no bin\x64\sl.interposer.dll.' }
         $top = Split-Path (Split-Path (Split-Path $found.FullName))
         New-Item -ItemType Directory -Force $bin | Out-Null
-        Get-ChildItem (Join-Path $top 'bin\x64') -File |
+        Get-ChildItem -LiteralPath (Join-Path $top 'bin\x64') -File |
             Where-Object { $dlls -contains $_.Name -or $_.Name -match 'license.*\.txt$' } |
             Copy-Item -Destination $bin -Force
-        Copy-Item (Join-Path $top 'license.txt') $sl -Force -ErrorAction SilentlyContinue
-        Remove-Item $into -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item $zip -Force
+        Copy-Item -LiteralPath (Join-Path $top 'license.txt') -Destination $sl -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $into -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $zip -Force
     }
 }
-$still = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
+$still = @($dlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bin $_) -PathType Leaf) })
 if ($still) { throw "Not there after all: $($still -join ', ')" }
 Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS, Reflex)"
 Write-Host ''

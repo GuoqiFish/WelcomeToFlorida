@@ -69,8 +69,9 @@ pub struct Asked {
     pub mvec: [f32; 2],
     /// `VICTORY_DLSS_REACTIVE=0`: the reactive mask is not given to DLSS.
     pub reactive: bool,
-    /// `VICTORY_STREAMLINE_LOG=<folder>`: Streamline's own log there, verbose.
+    /// `VICTORY_STREAMLINE_LOG=<folder>`: Streamline's own log there.
     pub log_dir: Option<PathBuf>,
+    pub log_verbose: bool,
     /// `VICTORY_FRAMEGEN_HUDLESS=0`: with frame generation, no colour
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
@@ -100,6 +101,7 @@ impl Asked {
                 .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
             None => 0,
         };
+        let log_dir = var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from);
         Ok(Asked {
             dlss: on("VICTORY_DLSS"),
             framegen,
@@ -109,7 +111,8 @@ impl Asked {
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
-            log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
+            log_verbose: log_dir.is_some() && var("VICTORY_STREAMLINE_LOG_VERBOSE").as_deref() != Some("0"),
+            log_dir,
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
         })
@@ -346,7 +349,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
         show_console: false,
-        log_level: if asked.log_dir.is_some() { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
+        log_level: if asked.log_verbose { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
         paths_to_plugins: paths.as_ptr(),
         num_paths_to_plugins: 1,
         path_to_logs_and_data: log_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
