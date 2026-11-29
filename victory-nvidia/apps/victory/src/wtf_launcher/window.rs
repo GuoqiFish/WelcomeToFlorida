@@ -41,7 +41,7 @@ use windows::{
     core::{Error, HSTRING, Interface, PCWSTR, w},
 };
 
-use super::{Paths, Settings, export_logs, now, start_game};
+use super::{DlssMode, Paths, Settings, export_logs, now, start_game};
 
 const TITLE: PCWSTR = w!("WelcomeToFlorida");
 const CLASS: PCWSTR = w!("WelcomeToFlorida.Launcher");
@@ -61,8 +61,14 @@ const EXPORT: u16 = 103;
 const CLOSE: u16 = 104;
 const SAVE: u16 = 105;
 const RESET: u16 = 106;
-const FIDELITYFX: u16 = 107;
+const UPSCALER: u16 = 107;
 const BROWSE: u16 = 110;
+
+const UPSCALER_CHOICES: [(&str, Option<DlssMode>); 3] = [
+    ("DLSS Quality (Q)", Some(DlssMode::Quality)),
+    ("DLSS Performance (P)", Some(DlssMode::Performance)),
+    ("FidelityFX（游戏原生）", None),
+];
 
 pub(super) fn run(paths: Paths) -> Result<()> {
     // SAFETY: the GUI owns this single-instance mutex handle until its message loop ends.
@@ -104,7 +110,7 @@ pub(super) fn run(paths: Paths) -> Result<()> {
             format!("{error:#}。当前使用默认配置。"),
         ),
     };
-    window.set_profile(settings.fidelityfx);
+    window.set_profile(&settings);
     set_text(window.status, &message);
     // SAFETY: the window and all of its controls belong to this thread.
     unsafe {
@@ -184,7 +190,7 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                 SAVE if editing => window.read_settings(&paths).and_then(|updated| {
                     updated.save(&paths)?;
                     settings = updated;
-                    window.set_profile(settings.fidelityfx);
+                    window.set_profile(&settings);
                     editing = false;
                     window.toggle_settings(false)?;
                     set_text(window.status, "配置已保存，下次启动游戏时生效。");
@@ -264,7 +270,7 @@ struct Window {
     configure: HWND,
     export: HWND,
     status: HWND,
-    fidelityfx: HWND,
+    upscaler: HWND,
     fields: [HWND; 4],
     settings_controls: Vec<HWND>,
     dpi: u32,
@@ -408,14 +414,26 @@ impl Window {
                     0,
                 )?);
             }
-            let fidelityfx = button(
-                "使用游戏原生 FidelityFX 超分辨率",
-                FIDELITYFX,
-                [26, 426, 410, 26],
-                false,
-                BS_AUTOCHECKBOX as u32,
+            settings_controls.push(label("超分辨率", 0, [26, 432, 111, 23], false)?);
+            let upscaler = make(
+                w!("COMBOBOX"),
+                "",
+                UPSCALER,
+                [139, 426, 398, 125],
+                WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32,
+                WINDOW_EX_STYLE(0),
             )?;
-            settings_controls.push(fidelityfx);
+            for (text, _) in UPSCALER_CHOICES {
+                let text = HSTRING::from(text);
+                let result = SendMessageW(
+                    upscaler,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(text.as_ptr() as isize)),
+                );
+                ensure!(result.0 >= 0, "无法添加超分辨率选项。");
+            }
+            settings_controls.push(upscaler);
             settings_controls.push(button("恢复默认", RESET, [384, 465, 107, 30], false, 0)?);
             settings_controls.push(button("保存配置", SAVE, [501, 465, 113, 30], false, 0)?);
             Ok(Self {
@@ -425,7 +443,7 @@ impl Window {
                 configure,
                 export,
                 status,
-                fidelityfx,
+                upscaler,
                 fields,
                 settings_controls,
                 dpi,
@@ -441,12 +459,8 @@ impl Window {
         }
     }
 
-    fn set_profile(&self, fidelityfx: bool) {
-        let upscaler = if fidelityfx {
-            "FidelityFX Quality"
-        } else {
-            "DLSS Quality"
-        };
+    fn set_profile(&self, settings: &Settings) {
+        let upscaler = settings.upscaler_label();
         set_text(
             self.profile,
             &format!("Series S  ·  1080p 输出  ·  {upscaler}  ·  帧生成关闭"),
@@ -495,14 +509,14 @@ impl Window {
                     .map_or_else(Default::default, Path::to_string_lossy),
             );
         }
-        // SAFETY: the checkbox belongs to this thread and takes an integer state.
+        let dlss_mode = (!settings.fidelityfx).then_some(settings.dlss_mode);
+        let selection = UPSCALER_CHOICES
+            .iter()
+            .position(|&(_, mode)| mode == dlss_mode)
+            .unwrap_or_default();
+        // SAFETY: the combo box belongs to this thread and takes an integer index.
         unsafe {
-            SendMessageW(
-                self.fidelityfx,
-                BM_SETCHECK,
-                Some(WPARAM(usize::from(settings.fidelityfx))),
-                None,
-            );
+            SendMessageW(self.upscaler, CB_SETCURSEL, Some(WPARAM(selection)), None);
         }
     }
 
@@ -518,14 +532,18 @@ impl Window {
             Ok((Some(&path) != default).then_some(path))
         };
         let defaults = paths.defaults();
-        // SAFETY: the checkbox belongs to this thread.
-        let fidelityfx = unsafe { SendMessageW(self.fidelityfx, BM_GETCHECK, None, None) }.0 == 1;
+        // SAFETY: the combo box belongs to this thread and returns an integer index.
+        let selection = unsafe { SendMessageW(self.upscaler, CB_GETCURSEL, None, None) }.0;
+        let &(_, dlss_mode) = UPSCALER_CHOICES
+            .get(selection as usize)
+            .context("请选择超分辨率模式。")?;
         Ok(Settings {
             game_dir: read(0, "游戏目录", defaults.game_dir.as_ref())?,
             data_dir: read(1, "存档目录", defaults.data_dir.as_ref())?,
             cache_dir: read(2, "缓存目录", defaults.cache_dir.as_ref())?,
             streamline_dir: read(3, "Streamline", None)?,
-            fidelityfx,
+            fidelityfx: dlss_mode.is_none(),
+            dlss_mode: dlss_mode.unwrap_or_default(),
         })
     }
 }

@@ -6,7 +6,7 @@
 
 将 `WelcomeToFlorida.exe` 放到游戏根目录，与 `game_scarlett_master.exe` 同级。双击打开启动器，点击「启动游戏」。默认采用 `PlayWithSave.ps1` 的 Series S 配置，720p 内部渲染，DLSS Quality 输出 1080p，关闭帧生成。游戏进度和游戏内设置共用 `%LOCALAPPDATA%\WTFVI\Data`，着色器和管线缓存使用 `%LOCALAPPDATA%\WelcomeToFlorida\nvidia\cache`。
 
-「配置」可以修改游戏、存档、缓存和 Streamline 目录，也可切换到游戏原生 FidelityFX 超分辨率。修改后点击「保存配置」。Streamline 目录留空会优先使用本机已有的组件，缺失时从 NVIDIA 下载 Streamline 2.14.16 和 DLSS。
+「配置」可以修改游戏、存档、缓存和 Streamline 目录。「超分辨率」可选 DLSS Quality（Q，默认）、DLSS Performance（P）或游戏原生 FidelityFX。以 1080p 输出时，Q 的目标内部渲染分辨率为 1280×720，P 为 960×540。若 Q 启动时崩溃，可以选 P 复测。点击「保存配置」后，下次启动游戏时生效。每次启动的所选模式都会写入诊断日志。Streamline 目录留空会优先使用本机已有的组件，缺失时从 NVIDIA 下载 Streamline 2.14.16 和 DLSS。
 
 「打开日志目录」会打开 `%LOCALAPPDATA%\WelcomeToFlorida\logs`。每次启动会创建一个会话目录，记录启动配置、游戏和渲染输出、Streamline、下载及崩溃文本。「导出日志 ZIP」可将这些会话的文本日志打包，选好保存位置后即可把 ZIP 发给项目维护者。日志可能含本机目录名和设备型号，可先打开检查。
 
@@ -22,7 +22,7 @@
 
 准备 Windows x64、支持 AVX2 的 CPU、支持 Shader Model 6.6 和 Mesh Shader 的 Direct3D 12 GPU，以及包含 `game_scarlett_master.exe` 的完整本地游戏目录。构建需要 Rustup、MSVC C++ 构建工具、Windows SDK、Python 3 和 .NET Framework 4.8。
 
-本项目的 NVIDIA 配置已在 Windows 11 x64（内部版本 26200）实测。社区贡献者重编后端启用 Agility SDK，在 Windows 10 x64 上启动并通过追逐战。当前发布配置的 Win10 实机验证仍待完成。[Windows 10 复现说明](docs/series-s-rendering-plan.md#windows-10-兼容性) · [Issue #1](https://github.com/GuoqiFish/WelcomeToFlorida/issues/1)
+本项目的 NVIDIA 配置已在 Windows 11 x64（内部版本 26200）实测。社区报告记录了 Windows 10 x64 上重编后端并通过追逐战，以及 Windows 10 22H2（19045）上使用 Agility SDK 1.620.2 跑过序章。当前发布配置的 Win10 实机验证仍待完成。[Windows 10 复现说明](docs/series-s-rendering-plan.md#windows-10-兼容性)
 
 ### VIctory-NVIDIA（Series S 与 DLSS）
 
@@ -42,6 +42,8 @@
 ```
 
 已有 Streamline 时，可用 `-StreamlineDirectory` 指定包含 DLL 的目录。也可用 `-DataDirectory` 指定仓库外的自定义存档目录，之后每次启动都传入同一路径。
+
+可用 `.\PlayWithSave.ps1 -ImmediatePresent` 试用 DXGI 立即呈现，同时保留 Streamline 代理。另可用 `-NativeSwapChain` 单独测试原生交换链。两项默认关闭，均沿用 DLSS Quality 和关闭帧生成的配置。RTX 5060 Laptop 的帧率与内存记录见 [交换链对照](docs/series-s-rendering-plan.md#streamline-交换链对照)。
 
 **迁移旧档。** 正常退出游戏后，将旧 `data` 目录的全部内容复制到 `%LOCALAPPDATA%\WTFVI\Data`，使游戏的子目录（例如 `7952987A`）直接位于 `Data` 下。如果目标已有存档，请先备份。直接用 `Play-SeriesS-DLSS.ps1` 启动时，旧档默认在 `%LOCALAPPDATA%\WelcomeToFlorida\nvidia\data`。隔离测试的存档位置可在对应 `run.txt` 的 `VICTORY_DATA_DIR=` 一行查到。
 
@@ -96,10 +98,12 @@ Copy-Item -LiteralPath '.\cool_fox\target\diag\victory.exe' -Destination (Join-P
 | 指标 | 实机记录 |
 | --- | --- |
 | 帧率 | 观察峰值约 **25 FPS**，序章片段平均约 **15–20 FPS**。帧率随场景变化，固定路线仍待复测。 |
-| 固定室外步行实显 | 2 GiB 渲染目标预留试验平均 **9.24 FPS**，P95 帧时间 **136.19 ms**。验收要求同一路段连续两轮均达到平均 ≥10 FPS、P95 ≤150 ms。 |
+| 固定室外步行实显 | 2 GiB 渲染目标预留试验平均 **9.24 FPS**，P95 帧时间 **136.19 ms**。本轮固定路线的前台 3D 实显目标为平均 **15–25 FPS**、峰值 **30 FPS**。 |
 | 整卡显存占用 | 峰值约 **8 GB**（纹理预算试验为 7.64 GiB），短程对照平均约 **5 GB**（5.47 GiB）。跑至首个检查点的一轮平均为 6.59 GiB。 |
 
 固定路线的 CPU 提交、内存压力和画质复测见 [Series S 渲染验证计划](docs/series-s-rendering-plan.md)。RTX 2070 SUPER 上的社区记录另有追逐战设备移除、长时间运行和驾驶掉帧样本。[追逐战与驾驶压力复测](docs/series-s-rendering-plan.md#追逐战与驾驶压力复测)
+
+RTX 2070 SUPER 的另一份报告记录了 FSR 3 帧生成、DLSS 过曝和近景人物缺失。适用构建和帧率统计口径见 [RTX 2070 SUPER 渲染对照](docs/series-s-rendering-plan.md#rtx-2070-super-渲染对照)。
 
 当前配置关闭 BVH 构建，依赖 BVH 的光追通道会被跳过。部分阴影偏暗，材质细节仍在验证。
 

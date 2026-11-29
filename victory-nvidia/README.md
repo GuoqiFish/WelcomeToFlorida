@@ -225,9 +225,9 @@ What is known to be wrong:
 ## How to run it
 
 You need Windows 10 or 11 (x64), a CPU with AVX2, 32 GB of RAM or more, an
-SSD, an NVIDIA GeForce RTX card with a recent driver (RTX 40 or later for frame
-generation, with hardware-accelerated GPU scheduling on; more than 2x needs an
-RTX 50), [Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio
+SSD, an NVIDIA GeForce RTX card with a recent driver (RTX 40 or later for DLSS
+Frame Generation with hardware-accelerated GPU scheduling on, and RTX 50 for
+more than 2x), [Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio
 Build Tools with "Desktop development with C++", and **your own dump** of the
 title's Xbox Series build v1.0.2.1 (the folder with
 `game_scarlett_master.exe`).
@@ -253,13 +253,13 @@ fork has always had; its options:
 
 | Option | What |
 |---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
+| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation off |
 | `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
 | `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
 | `-Fps 60` | a frame rate cap (30 is the title's own) |
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-NoFrameGenReady` | frame generation only with `-FrameGen` (it is otherwise made ready at every start, so the menu can switch it) |
+| `-FrameGenReady` | prepare frame generation at launch so F1 can enable it without a restart. The equivalent option for direct `victory play` is `--framegen-ready`. |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
 | `-More @{VICTORY_X='1'}` | add or override any switch |
 

@@ -316,7 +316,8 @@ void place(uint3 at : SV_DispatchThreadID) {
 
 #ifdef GATHER
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
+// One full Wave32 per group across the 160 by 90 point grid.
+[numthreads(32, 1, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
@@ -783,6 +784,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let gather = || {
+            run(&pass.place, 8, 9, 1);
+            run(&pass.gather, 5, 90, 1);
+        };
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
@@ -792,16 +797,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    gather();
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                gather();
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }

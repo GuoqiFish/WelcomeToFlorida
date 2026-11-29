@@ -128,6 +128,8 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
+/// The head blend-shape map dispatch can run only once, so its pipeline
+/// goes in the early queue with the screen-pass wait budget.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
         matches!(
@@ -138,9 +140,12 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
+                | HEAD_BLEND_SHAPE_MAP
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
+
+const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
@@ -664,6 +669,25 @@ mod tests {
             missing(&p).as_deref(),
             Some("left out on purpose: shades ray-tracing hits without BVH, left out")
         );
+    }
+
+    #[test]
+    fn head_blend_shape_pipeline_is_prepared_at_creation() {
+        let shader = |hash: &str| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+            })
+        };
+        let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
+        assert!(head.scene_input && head.screen);
+        let other = Pending::new(vec![shader("0123456789abcdef")], None);
+        assert!(!other.scene_input && !other.screen);
     }
 
     #[test]

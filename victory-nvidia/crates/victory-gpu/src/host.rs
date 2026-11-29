@@ -2368,6 +2368,8 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Title-filled host textures overwritten by copies or resolves in this list.
+    texture_writes: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -5824,6 +5826,9 @@ impl Host {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+            // A partial copy can need its own prelude to initialize the
+            // untouched texels. Only later lists see this GPU write.
+            list.publish_texture_writes();
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -7667,6 +7672,24 @@ impl HostList {
         deferred.prelude_uploads.push(upload);
     }
 
+    /// Record a write to the host copy held by this list's GPU commands.
+    pub(crate) fn note_texture_write(&self, resource: crate::object::This, texture: &ID3D12Resource) {
+        const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+        if crate::texture::prelude_uploads()
+            && let Some(copy) = crate::resource::made_copy(resource)
+            && copy.flags() & TARGET_DEPTH_UNORDERED == 0
+            && copy.texture.as_raw() == texture.as_raw()
+        {
+            self.deferred().texture_writes.push(copy);
+        }
+    }
+
+    fn publish_texture_writes(&self) {
+        for copy in &self.deferred().texture_writes {
+            copy.gpu_written.store(true, Ordering::Release);
+        }
+    }
+
     /// At submission, after the list's steps: the textures whose upload its
     /// prelude records, each with whether it is the first upload into its
     /// host copy. Their staging buffers are refreshed first (those the
@@ -8574,7 +8597,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -8756,9 +8779,9 @@ impl Batch {
                     }
                 });
             } else if light {
-                // A number to a free thread, not a job to each copy.
+                // Give refresh ranges to the first free worker.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
+                crate::shadow::wide_each_from(refreshes.len(), 0, crate::shadow::wide_chunk(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
                     if large && shadow.nothing_new(*from, *to - *from) {
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
@@ -9243,6 +9266,9 @@ const BUFFERS: u32 = 2;
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
+    allow_tearing: bool,
+    present_error_logged: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -9258,6 +9284,40 @@ struct Presenter {
     panel: panel::Panel,
     /// The F1 settings menu.
     menu: menu::Menu,
+}
+
+impl Presenter {
+    fn show(&mut self, frame: u64) -> windows::core::HRESULT {
+        let flags = if self.allow_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+        // SAFETY: this presenter owns the live windowed swap chain.
+        let mut result = unsafe { self.swap_chain.Present(0, flags) };
+        if self.allow_tearing && result == DXGI_ERROR_INVALID_CALL {
+            self.allow_tearing = false;
+            tracing::warn!(code = %result, frame, "DXGI rejected immediate presentation; retrying with the standard Present flags");
+            // SAFETY: the rejected call did not present the buffer, which is still ready.
+            result = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+            tracing::info!(code = %result, frame, "standard Present retry result");
+        }
+        if result.is_err() && !self.present_error_logged {
+            self.present_error_logged = true;
+            tracing::warn!(code = %result, frame, "DXGI Present failed (first failure)");
+        }
+        result
+    }
+}
+
+fn supports_tearing(factory: &IDXGIFactory2) -> bool {
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else { return false };
+    let mut supported = windows::core::BOOL(0);
+    // SAFETY: DXGI writes one BOOL for this feature.
+    let result = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut supported).cast(),
+            size_of_val(&supported) as u32,
+        )
+    };
+    result.is_ok() && supported.as_bool()
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9824,7 +9884,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, p.swap_chain_flags)
             };
             match resized {
                 Ok(()) => {
@@ -10050,7 +10110,7 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let _ = p.show(frame);
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
@@ -10087,7 +10147,14 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let proxy = crate::streamline::swap_chain_factory(&factory);
+            let immediate = std::env::var_os("VICTORY_TEARING").is_some_and(|value| value == "1");
+            let mut swap_chain_flags = if immediate && proxy.is_none() && supports_tearing(&factory) {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -10098,11 +10165,12 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: swap_chain_flags.0 as u32,
                 ..Default::default()
             };
             // With frame generation, through Streamline's factory proxy and
             // on its queue proxy: the swap chain is its proxy.
-            let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
+            let proxied = proxy.map(|(proxy, queue)| {
                 proxy
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
@@ -10124,16 +10192,38 @@ impl Host {
                 }
                 // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
                 // generation: Streamline's proxy of it, for its present hook.)
-                None => crate::streamline::present_hooked(
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                ),
+                None => {
+                    let mut chain = factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None);
+                    if swap_chain_flags == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                        && let Err(error) = &chain
+                        && matches!(error.code(), DXGI_ERROR_INVALID_CALL | windows::Win32::Foundation::E_INVALIDARG)
+                    {
+                        tracing::warn!(code = %error.code(), "DXGI rejected immediate swap chain creation; retrying with the standard flags");
+                        swap_chain_flags = DXGI_SWAP_CHAIN_FLAG(0);
+                        desc.Flags = 0;
+                        chain = factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None);
+                    }
+                    let chain = chain?.cast::<IDXGISwapChain3>()?;
+                    if swap_chain_flags == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING {
+                        // Keep the swap chain windowed when DXGI sees Alt+Enter.
+                        let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                    }
+                    crate::streamline::present_hooked(chain)
+                }
             };
+            let allow_tearing = swap_chain_flags == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+            if immediate {
+                tracing::info!(allow_tearing, "DXGI immediate presentation requested (VICTORY_TEARING=1)");
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                swap_chain_flags,
+                allow_tearing,
+                present_error_logged: false,
                 width,
                 height,
                 format,
@@ -10813,12 +10903,22 @@ mod refresh_tests {
         }
     }
 
+    /// One submission's asking at a time in this test process, as in the
+    /// layer (one thread prepares them): taken by [`submission`] and by the
+    /// tests that ask as a submission does themselves. (Without it, one
+    /// test's asking ended another's while a third thread of that one was
+    /// refreshing: 4 of 40 runs of these tests with `watch::`'s left a copy
+    /// behind, with every hold of pages, 1 of 40 holding all memory; none
+    /// in 60 of the test alone.)
+    fn one_submission() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Prepares as a submission does: one asking for all the ranges, the
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
-        // One at a time, as submissions are.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = one_submission();
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
@@ -10893,6 +10993,100 @@ mod refresh_tests {
                 assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}", byte(*at));
             }
         }
+    }
+
+    /// A submission's asking beside other threads' askings, as the heaps'
+    /// thread and the helpers' texture refreshes ask while one is prepared:
+    /// copies of the same title memory refreshed by a submission on one
+    /// thread and one range at a time on another, while a third asks about
+    /// other memory without end. Whatever was written before a round, every
+    /// copy holds what title memory holds after it (an asking that forgot
+    /// pages another had not yet noted would leave one of them behind).
+    #[test]
+    fn askings_of_other_threads_beside_a_submission() {
+        const LEN: usize = 32 * PAGE;
+        let mut random = Random(0x2468_1357_ACE0_BDF9);
+        let regions = [title(LEN, false), title(LEN, true)];
+        let elsewhere = title(LEN, false);
+        // SAFETY: the test's own memory.
+        unsafe {
+            for r in regions.into_iter().chain([elsewhere]) {
+                std::ptr::write_bytes(r as *mut u8, 1, LEN);
+            }
+        }
+        // The submission's copies, and the other thread's over the same
+        // memory, cut elsewhere.
+        let cut = |spans: &[(usize, usize)]| -> Vec<(Arc<Shadow>, *mut u8, usize, usize)> {
+            regions
+                .iter()
+                .flat_map(|&region| {
+                    spans.iter().map(move |&(from, to)| {
+                        let data = memory(to - from);
+                        (Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data, region + from, to - from)
+                    })
+                })
+                .collect()
+        };
+        let ours = cut(&(0..8).map(|i| (i * 4 * PAGE, (i + 1) * 4 * PAGE)).collect::<Vec<_>>());
+        let theirs = cut(&[(100, 6 * PAGE + 9), (6 * PAGE + 9, 19 * PAGE), (19 * PAGE, LEN - 3), (3 * PAGE, 4 * PAGE + 1)]);
+        let ranges: Vec<(Arc<Shadow>, usize, usize)> = ours.iter().map(|c| (c.0.clone(), c.2, c.3)).collect();
+        let same = |c: &(Arc<Shadow>, *mut u8, usize, usize)| unsafe {
+            std::slice::from_raw_parts(c.2 as *const u8, c.3) == std::slice::from_raw_parts(c.1, c.3)
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        // Told to stop however the rounds end (a failed one too: the scope
+        // would wait for it without end).
+        struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        const ROUNDS: usize = 300;
+        // (Raw pointers are the test's own memory, used by one thread at a time.)
+        struct Sent<T>(T);
+        unsafe impl<T> Send for Sent<T> {}
+        unsafe impl<T> Sync for Sent<T> {}
+        let theirs = Sent(theirs);
+        std::thread::scope(|s| {
+            // Without end, about memory no copy here holds.
+            s.spawn(|| {
+                let mut n = 0usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let at = elsewhere + (n * 7 % 31) * PAGE;
+                    // SAFETY: the test's own memory.
+                    unsafe { (at as *mut u8).write_volatile(n as u8) };
+                    let _ = crate::watch::writes(at, at + PAGE, false);
+                    n += 1;
+                }
+            });
+            let _stop = Stop(&stop);
+            for round in 0..ROUNDS {
+                for _ in 0..1 + random.below(8) {
+                    let at = regions[random.below(2)] + random.below(LEN - 64);
+                    for i in 0..1 + random.below(60) {
+                        // SAFETY: the test's own memory.
+                        unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
+                    }
+                }
+                // One range at a time on another thread, beside the submission.
+                std::thread::scope(|s| {
+                    let theirs = &theirs;
+                    s.spawn(move || {
+                        for c in &theirs.0 {
+                            c.0.update(c.2, c.3);
+                        }
+                    });
+                    submission(&ranges, 1 + random.below(3));
+                });
+                for c in &ours {
+                    assert!(same(c), "round {round}: a copy the submission refreshed at {:#x}+{:#x} differs", c.2, c.3);
+                }
+                for c in &theirs.0 {
+                    assert!(same(c), "round {round}: a copy refreshed beside it at {:#x}+{:#x} differs", c.2, c.3);
+                }
+            }
+        });
     }
 
     /// A copy in the card's memory, with the card's side and the sends to it
@@ -11195,6 +11389,7 @@ mod refresh_tests {
             // Ends in the middle of pages.
             let (at, len) = (region + 500, 5 * PAGE);
             let look = |expected: bool, what: &str| {
+                let _one = one_submission();
                 // The submission's one asking, which takes two ranges. (Again
                 // if a submission of another test ended it.)
                 let mut known = false;

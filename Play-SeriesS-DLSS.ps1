@@ -6,7 +6,9 @@ param(
     [string]$StreamlineDirectory = $env:VICTORY_STREAMLINE_DIR,
     [string]$DataDirectory = (Join-Path $env:LOCALAPPDATA 'WelcomeToFlorida/nvidia/data'),
     [string]$CacheDirectory = (Join-Path $env:LOCALAPPDATA 'WelcomeToFlorida/nvidia/cache'),
-    [switch]$WarmCache
+    [switch]$WarmCache,
+    [switch]$NativeSwapChain,
+    [switch]$ImmediatePresent
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,6 +48,8 @@ $profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-StringData
 $profile['VICTORY_DATA_DIR'] = $data
 $profile['VICTORY_CACHE_DIR'] = $cache
 $profile['VICTORY_STREAMLINE_DIR'] = $StreamlineDirectory
+$profile['VICTORY_STREAMLINE_PRESENT'] = $(if ($NativeSwapChain) { '0' } else { '1' })
+$profile['VICTORY_TEARING'] = $(if ($ImmediatePresent) { '1' } else { '0' })
 
 $launch = [Diagnostics.ProcessStartInfo]::new()
 $launch.UseShellExecute = $false

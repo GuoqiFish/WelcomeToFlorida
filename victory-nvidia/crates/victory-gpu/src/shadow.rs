@@ -1096,9 +1096,44 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
     out
 }
 
+/// Subtract sorted, disjoint ranges and return offsets relative to `from`.
+/// Adapted from qlfu’s VIctory-NVIDIA 225cba4.
+fn outside_sorted_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let mut at = from;
+    let first = skip.partition_point(|&(_, end)| end <= from);
+    for &(start, end) in &skip[first..] {
+        if start >= to {
+            break;
+        }
+        if at < start {
+            out.push((at - from, start - from));
+        }
+        at = at.max(end);
+    }
+    if at < to {
+        out.push((at - from, to - from));
+    }
+}
+
 #[cfg(test)]
 mod relay_tests {
-    use super::{Flights, changed_runs, merge_piece, outside};
+    use super::{Flights, changed_runs, joined, merge_piece, outside, outside_sorted_into};
+
+    #[test]
+    fn sorted_landing_ranges_match_original_subtraction() {
+        let skip = vec![(150, 200), (50, 120), (110, 140), (260, 300), (200, 210), (20, 40)];
+        let sorted = joined(skip.clone());
+        let mut parts = Vec::new();
+        for (from, to) in [(0, 320), (40, 260), (100, 210), (140, 150), (300, 400)] {
+            outside_sorted_into(from, to, &sorted, &mut parts);
+            let expected: Vec<_> = outside(from, to, skip.clone())
+                .into_iter()
+                .map(|(start, end)| (start - from, end - from))
+                .collect();
+            assert_eq!(parts, expected);
+        }
+    }
 
     /// A range two flights declared is free only when both are done, in
     /// either order; a submission that declares it many times counts once.
@@ -1671,6 +1706,73 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         })
         .collect();
     wide(jobs);
+}
+
+/// The number of short refreshes claimed at once by a worker. A value of 1
+/// preserves the original scheduling (VIctory-NVIDIA 7ab985d0).
+pub(crate) fn wide_chunk() -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let chunk = *CHUNK.get_or_init(|| {
+        let chunk = std::env::var("VICTORY_WIDE_CHUNK")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 256);
+        if chunk > 1 {
+            tracing::info!(chunk, "submission refreshes grouped by VICTORY_WIDE_CHUNK");
+        }
+        chunk
+    });
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if chunk > 1 && crate::ab::pick("VICTORY_WIDE_CHUNK") == Some(false) {
+        return 1;
+    }
+    chunk
+}
+
+/// Schedule the first `single` (long) refreshes individually and the rest
+/// in groups of `chunk`. Both use the same pool and completion wait as
+/// [`wide_each`]. Adapted from VIctory-NVIDIA 7ab985d0.
+pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if chunk <= 1 {
+        return wide_each(n, work);
+    }
+    let single = single.min(n);
+    let groups = single + (n - single).div_ceil(chunk);
+    if groups < 2 {
+        (0..n).for_each(work);
+        return;
+    }
+    wide_each(groups, move |group| {
+        if group < single {
+            work(group);
+        } else {
+            let start = single + (group - single) * chunk;
+            let end = start + chunk.min(n - start);
+            for index in start..end {
+                work(index);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod wide_chunk_tests {
+    use super::wide_each_from;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn parallel_groups_process_each_refresh_once() {
+        for (n, single, chunk) in [(0, 0, 8), (7, 0, 8), (1000, 3, 16), (200, 300, 8), (257, 3, 1)] {
+            let counts = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+            let counted = counts.clone();
+            wide_each_from(n, single, chunk, move |i| {
+                counted[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(counts.iter().all(|value| value.load(Ordering::Relaxed) == 1));
+        }
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -3821,6 +3923,8 @@ impl Shadow {
             }
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
+            let batch_dirty = crate::asked_for!("VICTORY_CARD_RANGE_BATCH");
+            let mut dirty = Vec::new();
             for (i, runs) in done.into_iter().enumerate() {
                 let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
                     continue;
@@ -3828,13 +3932,21 @@ impl Shadow {
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
                 MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                let changed = runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m));
+                if batch_dirty {
+                    dirty.extend(changed);
+                } else {
+                    self.card_changed_runs(changed);
+                }
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
                 if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
                     taken.push(stale[i]);
                 }
+            }
+            if batch_dirty {
+                self.card_changed_runs(dirty.into_iter());
             }
             drop(before);
             drop(merging);
@@ -4284,7 +4396,7 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -4730,13 +4842,20 @@ impl Shadow {
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
+        let batch_dirty = crate::asked_for!("VICTORY_CARD_RANGE_BATCH");
+        let skip = if batch_dirty { joined(skip) } else { skip };
+        let mut parts = Vec::new();
         let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            if batch_dirty {
+                outside_sorted_into(lo, hi, &skip, &mut parts);
+            } else {
+                let near = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+                parts = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.

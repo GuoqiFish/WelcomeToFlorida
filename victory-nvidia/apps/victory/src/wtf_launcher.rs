@@ -2,6 +2,7 @@
 
 mod window;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::fs::MetadataExt;
@@ -14,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
+use victory_hle::streamline::Mode;
 use windows::{
     Win32::{
         Foundation::HANDLE,
@@ -140,6 +142,14 @@ impl Paths {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DlssMode {
+    #[default]
+    Quality,
+    Performance,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Settings {
@@ -148,6 +158,7 @@ struct Settings {
     cache_dir: Option<PathBuf>,
     streamline_dir: Option<PathBuf>,
     fidelityfx: bool,
+    dlss_mode: DlssMode,
 }
 
 impl Settings {
@@ -175,6 +186,36 @@ impl Settings {
             cache_dir: self.cache_dir.clone().or(defaults.cache_dir),
             ..self.clone()
         }
+    }
+
+    fn upscaler_label(&self) -> &'static str {
+        match (self.fidelityfx, self.dlss_mode) {
+            (true, _) => "FidelityFX Quality",
+            (false, DlssMode::Quality) => "DLSS Quality",
+            (false, DlssMode::Performance) => "DLSS Performance",
+        }
+    }
+
+    fn launch_profile(&self) -> BTreeMap<&'static str, &'static str> {
+        let mut profile: BTreeMap<_, _> = PROFILE
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        let mode = match (self.fidelityfx, self.dlss_mode) {
+            (true, _) => {
+                profile.extend([
+                    ("VICTORY_DLSS", "0"),
+                    ("VICTORY_STREAMLINE_PRESENT", "0"),
+                    ("VICTORY_FSR_PATH", "1"),
+                ]);
+                Mode::Quality
+            }
+            (false, DlssMode::Quality) => Mode::Quality,
+            (false, DlssMode::Performance) => Mode::Performance,
+        };
+        profile.insert("VICTORY_DLSS_MODE", mode.name());
+        profile
     }
 }
 
@@ -216,6 +257,8 @@ fn run_game(
         env!("CARGO_PKG_VERSION")
     )?;
     let settings = settings.resolved(paths);
+    let profile = settings.launch_profile();
+    writeln!(log, "超分辨率 = {}", settings.upscaler_label())?;
     let game = settings
         .game_dir
         .context("无法判断游戏目录")?
@@ -270,18 +313,6 @@ fn run_game(
             command.env_remove(name);
         }
     }
-    let mut profile: std::collections::BTreeMap<_, _> = PROFILE
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| line.split_once('='))
-        .collect();
-    if settings.fidelityfx {
-        profile.extend([
-            ("VICTORY_DLSS", "0"),
-            ("VICTORY_STREAMLINE_PRESENT", "0"),
-            ("VICTORY_FSR_PATH", "1"),
-        ]);
-    }
     for (name, value) in &profile {
         writeln!(log, "{name}={value}")?;
     }
@@ -310,11 +341,7 @@ fn run_game(
             .env("VICTORY_STREAMLINE_DIR", &streamline)
             .env("VICTORY_STREAMLINE_LOG", session)
             .env("VICTORY_STREAMLINE_LOG_VERBOSE", "0");
-        writeln!(
-            log,
-            "超分辨率 = DLSS Quality\nStreamline = {}",
-            streamline.display()
-        )?;
+        writeln!(log, "Streamline = {}", streamline.display())?;
     }
 
     let mut game = command.spawn().context("无法启动游戏引擎")?;
@@ -479,20 +506,51 @@ mod tests {
         assert_eq!(defaults.data_dir, Some(paths.local.join(r"WTFVI\Data")));
         assert_eq!(defaults.cache_dir, Some(paths.root().join(r"nvidia\cache")));
         assert!(!defaults.fidelityfx);
+        assert_eq!(defaults.dlss_mode, DlssMode::Quality);
 
         let custom = fixture.path().join("隔离 存档");
         fs::create_dir(&custom)?;
         fs::write(custom.join("save"), b"existing save")?;
         Settings {
             data_dir: Some(custom.clone()),
-            fidelityfx: true,
+            dlss_mode: DlssMode::Performance,
             ..Settings::default()
         }
         .save(&paths)?;
         let config = Settings::load(&paths)?.resolved(&paths);
         assert_eq!(config.data_dir.as_deref(), Some(custom.as_path()));
-        assert!(config.fidelityfx);
+        assert!(!config.fidelityfx);
+        assert_eq!(config.dlss_mode, DlssMode::Performance);
         assert_eq!(fs::read(custom.join("save"))?, b"existing save");
+        Ok(())
+    }
+
+    #[test]
+    fn dlss_performance_changes_only_the_dlss_mode() {
+        let mut expected = Settings::default().launch_profile();
+        assert_eq!(
+            expected.insert("VICTORY_DLSS_MODE", "performance"),
+            Some("quality"),
+        );
+        let settings = Settings {
+            dlss_mode: DlssMode::Performance,
+            ..Settings::default()
+        };
+        assert_eq!(settings.launch_profile(), expected);
+    }
+
+    #[test]
+    fn fidelityfx_keeps_quality_and_loads_old_configs() -> Result<()> {
+        let mut settings: Settings = toml::from_str("fidelityfx = true")?;
+        assert!(settings.fidelityfx);
+        assert_eq!(settings.dlss_mode, DlssMode::Quality);
+        settings.dlss_mode = DlssMode::Performance;
+
+        let profile = settings.launch_profile();
+        assert_eq!(profile["VICTORY_DLSS"], "0");
+        assert_eq!(profile["VICTORY_DLSS_MODE"], "quality");
+        assert_eq!(profile["VICTORY_STREAMLINE_PRESENT"], "0");
+        assert_eq!(profile["VICTORY_FSR_PATH"], "1");
         Ok(())
     }
 

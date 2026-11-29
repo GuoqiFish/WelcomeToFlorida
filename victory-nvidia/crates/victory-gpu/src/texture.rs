@@ -960,6 +960,11 @@ pub(crate) fn prelude_uploads() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_UPLOADS").is_some_and(|v| v == "1"))
 }
 
+fn prelude_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_none_or(|v| v != "0"))
+}
+
 /// Whether the prelude of the list being submitted records the upload into
 /// a host texture ([`PreludeUpload::finish_refresh`]): `Some(first upload)`
 /// when it was never uploaded or its staging buffer was detiled since the
@@ -997,6 +1002,19 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        // Adapted from Ahyildiz's VIctory-NVIDIA 3f6ba01. A deferred upload
+        // can outlive the list that copied baked texels into its host copy.
+        if prelude_recheck() && self.copy.gpu_written.load(std::sync::atomic::Ordering::Acquire) {
+            static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let count = SKIPPED.fetch_add(1, Relaxed) + 1;
+            if count <= 8 || count.is_power_of_two() {
+                // SAFETY: the list holds the host copy.
+                let desc = unsafe { self.copy.texture.GetDesc() };
+                tracing::info!(count, copy = self.copy.serial, width = desc.Width, height = desc.Height,
+                    format = desc.Format.0, "deferred texture upload skipped after an earlier GPU list wrote its host copy");
+            }
+            return None;
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);

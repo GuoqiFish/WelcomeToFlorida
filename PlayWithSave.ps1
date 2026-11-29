@@ -4,7 +4,9 @@
 param(
     [string]$DataDirectory = (Join-Path $env:LOCALAPPDATA 'WTFVI/Data'),
     [string]$GameDirectory,
-    [string]$StreamlineDirectory
+    [string]$StreamlineDirectory,
+    [switch]$NativeSwapChain,
+    [switch]$ImmediatePresent
 )
 
 $ErrorActionPreference = 'Stop'

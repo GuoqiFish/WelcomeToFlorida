@@ -1575,6 +1575,54 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Ignore the padding the title can leave unwritten. Based on VIctory-NVIDIA
+/// 4eead678, from JMAN730/project-flamingo b1e0cd1d.
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    let mut fields = [0; 14];
+    // SAFETY: the caller supplies a possibly unaligned, 56-byte ResourceDesc.
+    // Dimension is word 0. Alignment through Flags are words 2 through 12.
+    unsafe {
+        fields[0] = src.read_unaligned();
+        fields[2..13].copy_from_slice(&src.add(2).cast::<[u32; 11]>().read_unaligned());
+    }
+    Some(fields)
+}
+
+/// Keep the active D3D12 union member and all the console fields. Based on
+/// VIctory-NVIDIA 144aca0f, which avoids creating shapes for unused words.
+fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    // SAFETY: the caller supplies a possibly unaligned, 64-byte view description.
+    let dimension = unsafe { src.add(1).read_unaligned() } as usize;
+    let (header, union, used) = if unordered {
+        // Buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array, 3D.
+        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
+        (2, 2, USED.get(dimension))
+    } else {
+        // Buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array, 3D,
+        // cube, cube array, acceleration structure.
+        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+        (3, 4, USED.get(dimension))
+    };
+    let Some(&used) = used.filter(|_| dimension != 0) else {
+        return words(desc);
+    };
+    let mut fields = [0; 16];
+    // SAFETY: these indices are within the supplied description and cover
+    // its header, active union fields, and console address and metadata.
+    for i in (0..header).chain(union..union + used).chain(10..16) {
+        fields[i] = unsafe { src.add(i).read_unaligned() };
+    }
+    Some(fields)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1584,7 +1632,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, false)) {
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1595,7 +1643,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (placed_resource_words(resource), placed_view_words(desc, true)) {
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1988,7 +2036,9 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        resource[1] = 0;
+        resource[13] = 0;
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
@@ -2027,6 +2077,56 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    #[test]
+    fn placed_views_share_records_only_when_live_fields_match() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let resource = [1, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let srv = [0, 1, 0x1688, 0, 16, 0, 64, 16, 0, 0, 0x1000, 6, 0, 0, 0, 0];
+        let uav = [0, 1, 16, 0, 64, 16, 0, 0, 0, 0, 0x1000, 6, 0, 0, 0, 0];
+        let null = std::ptr::null();
+        for (unordered, create, desc, count_word) in [
+            (false, create_placed_srv as extern "system" fn(_, _, _, _), srv, 6),
+            (true, create_placed_uav, uav, 4),
+        ] {
+            create(null, &resource, &desc, handle);
+            let first = slot;
+            let mut noisy_resource = resource;
+            noisy_resource[1] = 0xaaaa_aaaa;
+            noisy_resource[13] = 0xbbbb_bbbb;
+            let mut noisy_desc = desc;
+            noisy_desc[9] = 0xdead_beef;
+            if !unordered {
+                noisy_desc[3] = 0xdead_beef;
+            }
+            create(null, &noisy_resource, &noisy_desc, handle);
+            assert_eq!(slot, first);
+            assert_eq!(view(handle), Some(View::Placed(unordered, resource, desc)));
+
+            for field in [count_word, 10, 15] {
+                let mut changed = desc;
+                changed[field] += 1;
+                create(null, &resource, &changed, handle);
+                assert_ne!(slot, first);
+                assert_eq!(view(handle), Some(View::Placed(unordered, resource, changed)));
+            }
+            let mut changed_resource = resource;
+            changed_resource[12] = 4;
+            create(null, &changed_resource, &desc, handle);
+            assert_ne!(slot, first);
+            assert_eq!(view(handle), Some(View::Placed(unordered, changed_resource, desc)));
+        }
+        let texture = [28, 4, 0x1688, 1, 0, 1, 0, 0, 2, 3, 0x2000, 6, 0, 0, 0, 0];
+        let mut expected = texture;
+        expected[3] = 0;
+        expected[8..10].fill(0);
+        assert_eq!(placed_view_words(&texture, false), Some(expected));
+
+        let mut unknown = texture;
+        unknown[1] = u32::MAX;
+        assert_eq!(placed_view_words(&unknown, false), Some(unknown));
     }
 
     /// A released resource's views go stale; the same view of a new
