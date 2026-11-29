@@ -273,8 +273,76 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
     Ok(logs.join(format!("play-{}-{}.log", stamp(now), std::process::id())))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadPhase {
+    Inspect,
+    Range,
+    CurlArchive,
+    PowerShellArchive,
+    Extract,
+    Verify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DownloadProgress {
+    pub(crate) phase: DownloadPhase,
+    pub(crate) received: u64,
+    pub(crate) total: u64,
+}
+
+impl DownloadProgress {
+    fn parse(line: &[u8]) -> Option<Self> {
+        let mut fields = std::str::from_utf8(line)
+            .ok()?
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("WTF_DOWNLOAD\t")?
+            .split('\t');
+        let phase = match fields.next()? {
+            "inspect" => DownloadPhase::Inspect,
+            "range" => DownloadPhase::Range,
+            "curl" => DownloadPhase::CurlArchive,
+            "powershell" => DownloadPhase::PowerShellArchive,
+            "extract" => DownloadPhase::Extract,
+            "verify" => DownloadPhase::Verify,
+            _ => return None,
+        };
+        let received = fields.next()?.parse().ok()?;
+        let total = fields.next()?.parse().ok()?;
+        fields.next().is_none().then_some(Self {
+            phase,
+            received,
+            total,
+        })
+    }
+}
+
+pub(crate) struct FetchOutput<'a> {
+    pub(crate) log: &'a std::fs::File,
+    pub(crate) on_progress: &'a dyn Fn(DownloadProgress),
+}
+
+impl FetchOutput<'_> {
+    fn read(&self, output: std::io::PipeReader) -> Result<()> {
+        use std::io::BufRead;
+
+        let mut log = self.log;
+        let mut reader = std::io::BufReader::new(output);
+        let mut line = Vec::new();
+        let mut log_result = Ok(());
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            if let Some(progress) = DownloadProgress::parse(&line) {
+                (self.on_progress)(progress);
+            } else if log_result.is_ok() {
+                log_result = log.write_all(&line);
+            }
+            line.clear();
+        }
+        log_result.context("写入 NVIDIA 下载日志")
+    }
+}
+
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
-pub(crate) fn fetch(to: &Path, log: Option<&std::fs::File>) -> Result<()> {
+pub(crate) fn fetch(to: &Path, output: Option<FetchOutput<'_>>) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
     std::fs::create_dir_all(to).with_context(|| format!("创建 NVIDIA 组件目录 {}", to.display()))?;
@@ -289,21 +357,35 @@ pub(crate) fn fetch(to: &Path, log: Option<&std::fs::File>) -> Result<()> {
         .arg(&script)
         .arg("-To")
         .arg(to);
-    if let Some(log) = log {
+    let reader = if output.is_some() {
+        let (reader, writer) = std::io::pipe().context("创建 NVIDIA 下载输出管道")?;
         command
-            .arg("-DlssOnly")
+            .args(["-DlssOnly", "-ReportProgress"])
             .current_dir(to)
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .stdin(std::process::Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log.try_clone()?);
-    }
+            .stdout(writer.try_clone().context("连接 NVIDIA 下载日志管道")?)
+            .stderr(writer);
+        Some(reader)
+    } else {
+        None
+    };
     std::fs::write(&script, FETCH).with_context(|| format!("写入下载脚本 {}", script.display()))?;
-    let status = command.status();
+    let status = (|| -> Result<_> {
+        let mut child = command.spawn().with_context(|| {
+            format!("无法启动 Windows PowerShell {}", command.get_program().display())
+        })?;
+        // Only the child should hold write handles once we start reading to EOF.
+        drop(command);
+        let capture = output.zip(reader).map(|(output, reader)| output.read(reader));
+        let status = child.wait().context("无法查询 NVIDIA 下载脚本的退出状态")?;
+        if let Some(result) = capture {
+            result.context("无法读取 NVIDIA 下载脚本的输出")?;
+        }
+        Ok(status)
+    })();
     let _ = std::fs::remove_file(&script);
-    let status = status.with_context(|| {
-        format!("无法启动 Windows PowerShell {}", command.get_program().display())
-    })?;
+    let status = status?;
     anyhow::ensure!(status.success(), "NVIDIA 下载脚本退出（{status}）");
     let bin = to.join("Streamline").join("bin").join("x64");
     anyhow::ensure!(
@@ -431,6 +513,28 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_progress_records_are_distinct_from_diagnostics() {
+        assert_eq!(
+            DownloadProgress::parse(b"WTF_DOWNLOAD\trange\t512\t1024\r\n"),
+            Some(DownloadProgress {
+                phase: DownloadPhase::Range,
+                received: 512,
+                total: 1024,
+            })
+        );
+        assert_eq!(
+            DownloadProgress::parse(b"WTF_DOWNLOAD\tpowershell\t512\t0\n"),
+            Some(DownloadProgress {
+                phase: DownloadPhase::PowerShellArchive,
+                received: 512,
+                total: 0,
+            })
+        );
+        assert_eq!(DownloadProgress::parse(b"curl: (22) HTTP 503\r\n"), None);
+        assert_eq!(DownloadProgress::parse(b"WTF_DOWNLOAD\trange\t512\n"), None);
+    }
 
     fn options() -> Play {
         Play {

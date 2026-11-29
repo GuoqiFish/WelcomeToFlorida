@@ -348,7 +348,22 @@ fn log_tail(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn start_game(paths: &Paths, settings: &Settings, show: impl Fn(&str)) -> Result<(), ErrorReport> {
+#[derive(Clone, Copy)]
+enum LaunchUpdate {
+    PreparingNvidiaDownload,
+    NvidiaDownload(play::DownloadProgress),
+    UsingInstalledNvidia,
+    VerifyingNvidia,
+    UsingFidelityFx,
+    StartingGame,
+    GameStarted,
+}
+
+fn start_game(
+    paths: &Paths,
+    settings: &Settings,
+    report_progress: impl Fn(LaunchUpdate),
+) -> Result<(), ErrorReport> {
     let logs = paths.logs();
     fs::create_dir_all(&logs)
         .with_context(|| format!("创建目录 {}", logs.display()))
@@ -364,7 +379,7 @@ fn start_game(paths: &Paths, settings: &Settings, show: impl Fn(&str)) -> Result
         .with_context(|| format!("创建文件 {}", log.display()))
         .context("无法创建启动日志。")
         .and_then(|mut log| {
-            let result = run_game(paths, settings, &session, &mut log, show);
+            let result = run_game(paths, settings, &session, &mut log, report_progress);
             if let Err(error) = &result {
                 let _ = writeln!(log, "{} UTC  {error:#}", now());
             }
@@ -378,7 +393,7 @@ fn run_game(
     settings: &Settings,
     session: &Path,
     log: &mut File,
-    show: impl Fn(&str),
+    report_progress: impl Fn(LaunchUpdate),
 ) -> Result<()> {
     writeln!(
         log,
@@ -481,8 +496,15 @@ fn run_game(
         "已有游戏实例正在运行。请从游戏窗口退出后再试。\n同一实例正在运行的进程数 {active}"
     );
 
-    if !settings.fidelityfx {
-        let streamline = streamline_dir(paths, settings.streamline_dir.as_deref(), session, &show)?;
+    if settings.fidelityfx {
+        report_progress(LaunchUpdate::UsingFidelityFx);
+    } else {
+        let streamline = streamline_dir(
+            paths,
+            settings.streamline_dir.as_deref(),
+            session,
+            &report_progress,
+        )?;
         command
             .env("VICTORY_STREAMLINE_DIR", &streamline)
             .env("VICTORY_STREAMLINE_LOG", session)
@@ -490,6 +512,7 @@ fn run_game(
         writeln!(log, "Streamline = {}", streamline.display()).context("无法写入启动日志。")?;
     }
 
+    report_progress(LaunchUpdate::StartingGame);
     let mut child = command
         .spawn()
         .with_context(|| {
@@ -500,7 +523,7 @@ fn run_game(
             )
         })
         .context("无法启动游戏进程。")?;
-    show("游戏进程已启动。首次运行需要建立着色器缓存，进度可在日志目录查看。");
+    report_progress(LaunchUpdate::GameStarted);
     let pid = child.id();
     let _ = writeln!(log, "{} UTC  游戏进程 PID {pid}", now());
     let status = child
@@ -562,10 +585,11 @@ fn streamline_dir(
     paths: &Paths,
     chosen: Option<&Path>,
     session: &Path,
-    show: &impl Fn(&str),
+    report_progress: &impl Fn(LaunchUpdate),
 ) -> Result<PathBuf> {
     let complete = |dir: &Path| DLSS_DLLS.iter().all(|dll| dir.join(dll).is_file());
     if let Some(dir) = chosen {
+        report_progress(LaunchUpdate::UsingInstalledNvidia);
         check_streamline(dir).context("所选 Streamline 目录的 DLSS 文件不可用。")?;
         return Ok(dir.to_owned());
     }
@@ -578,11 +602,21 @@ fn streamline_dir(
         .chain([bin.clone(), shared])
         .find(|dir| dir.is_absolute() && complete(dir))
     {
+        report_progress(LaunchUpdate::UsingInstalledNvidia);
         return Ok(dir);
     }
-    show("正在从 NVIDIA 下载 Streamline 和 DLSS。首次启动需要联网。");
+    report_progress(LaunchUpdate::PreparingNvidiaDownload);
     let log = append_log(session.join(DOWNLOAD_LOG))?;
-    play::fetch(&target, Some(&log)).context("无法安装 NVIDIA 组件。")?;
+    let on_progress = |update| report_progress(LaunchUpdate::NvidiaDownload(update));
+    play::fetch(
+        &target,
+        Some(play::FetchOutput {
+            log: &log,
+            on_progress: &on_progress,
+        }),
+    )
+    .context("无法安装 NVIDIA 组件。")?;
+    report_progress(LaunchUpdate::VerifyingNvidia);
     check_streamline(&bin).context("下载结束后 DLSS 文件仍不可用。")?;
     Ok(bin)
 }

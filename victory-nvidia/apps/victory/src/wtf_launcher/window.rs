@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
@@ -26,6 +27,10 @@ use windows::{
             Threading::CreateMutexW,
         },
         UI::{
+            Controls::{
+                ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, PBM_SETMARQUEE,
+                PBM_SETPOS, PBM_SETSTATE, PBS_MARQUEE, PBST_ERROR, PBST_NORMAL, PROGRESS_CLASSW,
+            },
             HiDpi::{
                 AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem,
                 SetProcessDpiAwarenessContext,
@@ -43,13 +48,18 @@ use windows::{
     core::{Error, HSTRING, Interface, PCWSTR, w},
 };
 
-use super::{DlssMode, ErrorReport, Paths, Settings, export_logs, now, start_game};
+use crate::play::{DownloadPhase, DownloadProgress};
+
+use super::{DlssMode, ErrorReport, LaunchUpdate, Paths, Settings, export_logs, now, start_game};
 
 const TITLE: PCWSTR = w!("WelcomeToFlorida");
 const CLASS: PCWSTR = w!("WelcomeToFlorida.Launcher");
 const MUTEX: PCWSTR = w!("Local\\WelcomeToFlorida.Launcher");
 const WIDTH: i32 = 640;
 const MAIN_HEIGHT: i32 = 220;
+const STATUS_TOP: i32 = 153;
+const PROGRESS_ROW_HEIGHT: i32 = 31;
+const PROGRESS_HEIGHT: i32 = 5 * PROGRESS_ROW_HEIGHT + 9;
 const DETAILS_HEIGHT: i32 = 472;
 const DETAILS_TOP: i32 = 218;
 const SETTINGS_HEIGHT: i32 = 512;
@@ -123,6 +133,7 @@ pub(super) fn run(paths: Paths) -> Result<()> {
 
     let (sender, receiver) = mpsc::channel();
     let mut editing = false;
+    let mut settings_filled = false;
     let mut expanded = false;
     let mut game_busy = false;
     let mut export_busy = false;
@@ -139,7 +150,12 @@ pub(super) fn run(paths: Paths) -> Result<()> {
         {
             for event in receiver.try_iter() {
                 match event {
-                    Event::Status(text) => window.set_status(&text),
+                    Event::GameProgress(update) => {
+                        window.progress.update(update);
+                        if matches!(update, LaunchUpdate::GameStarted) {
+                            window.set_status("游戏进程已启动。首次运行需要建立着色器缓存，进度可在日志目录查看。");
+                        }
+                    }
                     Event::GameDone(result) => {
                         game_busy = false;
                         window.enable(window.start, true);
@@ -147,7 +163,10 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                             Ok(()) => {
                                 window.set_status("游戏已退出。可打开日志目录或导出诊断 ZIP。")
                             }
-                            Err(report) => window.show_error(report),
+                            Err(report) => {
+                                window.progress.fail();
+                                window.show_error(report);
+                            }
                         }
                     }
                     Event::ExportDone(result, path) => {
@@ -173,18 +192,24 @@ pub(super) fn run(paths: Paths) -> Result<()> {
         } else if message.hwnd == window.handle && message.message == ACTION {
             let outcome = match message.wParam.0 as u16 {
                 START if !game_busy => spawn_game(paths.clone(), settings.clone(), sender.clone())
-                    .map(|()| {
+                    .and_then(|()| {
                         game_busy = true;
                         window.enable(window.start, false);
-                        window.set_status("正在检查游戏、存档和图形组件…");
+                        window.set_status("正在准备启动游戏…");
+                        window.progress.begin();
+                        window.layout(false, false)?;
+                        editing = false;
+                        expanded = false;
+                        Ok(())
                     }),
                 CONFIGURE => {
                     let next_editing = expanded || !editing;
-                    if next_editing && !editing {
+                    if next_editing && !settings_filled {
                         window.fill_settings(&settings.resolved(&paths));
                     }
                     window.layout(next_editing, false).map(|()| {
                         editing = next_editing;
+                        settings_filled = next_editing;
                         expanded = false;
                     })
                 }
@@ -198,6 +223,7 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                     window.set_status("配置已保存，下次启动游戏时生效。");
                     window.layout(false, false)?;
                     editing = false;
+                    settings_filled = false;
                     Ok(())
                 }),
                 RESET if editing && !expanded => {
@@ -261,7 +287,7 @@ pub(super) fn run(paths: Paths) -> Result<()> {
 }
 
 enum Event {
-    Status(String),
+    GameProgress(LaunchUpdate),
     GameDone(Result<(), ErrorReport>),
     ExportDone(Result<usize>, PathBuf),
 }
@@ -269,8 +295,8 @@ enum Event {
 fn spawn_game(paths: Paths, settings: Settings, sender: Sender<Event>) -> Result<()> {
     std::thread::Builder::new()
         .spawn(move || {
-            let result = start_game(&paths, &settings, |text| {
-                let _ = sender.send(Event::Status(text.to_owned()));
+            let result = start_game(&paths, &settings, |update| {
+                let _ = sender.send(Event::GameProgress(update));
             });
             let _ = sender.send(Event::GameDone(result));
         })
@@ -287,6 +313,7 @@ struct Window {
     status: HWND,
     details_toggle: HWND,
     details: HWND,
+    progress: LaunchProgress,
     upscaler: HWND,
     fields: [HWND; 4],
     settings_controls: Vec<HWND>,
@@ -301,6 +328,11 @@ impl Window {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
             let dpi = GetDpiForSystem().max(96);
             let module = GetModuleHandleW(None)?.into();
+            let controls = INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_PROGRESS_CLASS,
+            };
+            ensure!(InitCommonControlsEx(&controls).as_bool(), "无法初始化 Windows 进度条控件。");
             let class = WNDCLASSW {
                 hInstance: module,
                 lpszClassName: CLASS,
@@ -400,14 +432,14 @@ impl Window {
                 w!("EDIT"),
                 "",
                 0,
-                [26, 153, 464, 51],
+                [26, STATUS_TOP, 464, 51],
                 WS_VISIBLE.0 | status_styles,
                 WS_EX_CLIENTEDGE,
             )?;
             let details_toggle = button(
                 "展开详情",
                 DETAILS,
-                [500, 170, 114, 34],
+                [500, STATUS_TOP + 17, 114, 34],
                 true,
                 WS_DISABLED.0,
             )?;
@@ -419,6 +451,25 @@ impl Window {
                 status_styles,
                 WS_EX_CLIENTEDGE,
             )?;
+
+            let progress_row = |index: u16| -> Result<ProgressRow> {
+                let y = STATUS_TOP + i32::from(index) * PROGRESS_ROW_HEIGHT;
+                let caption = label("", 0, [26, y, 588, 19], false)?;
+                let bar = make(
+                    PROGRESS_CLASSW,
+                    "",
+                    140 + index,
+                    [26, y + 19, 588, 9],
+                    0,
+                    WINDOW_EX_STYLE(0),
+                )?;
+                Ok(ProgressRow { caption, bar, percent: Cell::new(Some(0)) })
+            };
+            let progress = LaunchProgress {
+                stages: [progress_row(0)?, progress_row(1)?, progress_row(2)?, progress_row(3)?],
+                overall: progress_row(4)?,
+                state: Cell::new(ProgressState::Idle),
+            };
 
             let mut settings_controls = vec![label("启动配置", 0, [26, 227, 165, 24], false)?];
             let mut fields = [HWND::default(); 4];
@@ -478,6 +529,7 @@ impl Window {
                 status,
                 details_toggle,
                 details,
+                progress,
                 upscaler,
                 fields,
                 settings_controls,
@@ -540,10 +592,13 @@ impl Window {
     }
 
     fn resize(&self, editing: bool, expanded: bool) -> Result<()> {
+        let show_progress = !editing && !expanded && self.progress.state.get() != ProgressState::Idle;
         let client_height = if expanded {
             DETAILS_HEIGHT
         } else if editing {
             SETTINGS_HEIGHT
+        } else if show_progress {
+            MAIN_HEIGHT + PROGRESS_HEIGHT
         } else {
             MAIN_HEIGHT
         };
@@ -579,6 +634,21 @@ impl Window {
                 height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
+            let status_top = STATUS_TOP + if show_progress { PROGRESS_HEIGHT } else { 0 };
+            for (control, x, y) in [
+                (self.status, 26, status_top),
+                (self.details_toggle, 500, status_top + 17),
+            ] {
+                SetWindowPos(
+                    control,
+                    None,
+                    scale(x, self.dpi),
+                    scale(y, self.dpi),
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+            }
             if expanded {
                 let mut client = RECT::default();
                 GetClientRect(self.handle, &mut client)?;
@@ -603,6 +673,11 @@ impl Window {
                 );
             }
             let _ = ShowWindow(self.details, if expanded { SW_SHOWNA } else { SW_HIDE });
+            let progress_visibility = if show_progress { SW_SHOWNA } else { SW_HIDE };
+            for row in self.progress.stages.iter().chain([&self.progress.overall]) {
+                let _ = ShowWindow(row.caption, progress_visibility);
+                let _ = ShowWindow(row.bar, progress_visibility);
+            }
         }
         Ok(())
     }
@@ -663,6 +738,172 @@ impl Window {
             fidelityfx: dlss_mode.is_none(),
             dlss_mode: dlss_mode.unwrap_or_default(),
         })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchStage {
+    Check,
+    Download,
+    Install,
+    Start,
+}
+
+impl LaunchStage {
+    const LABELS: [&'static str; 4] = ["检查游戏、存档和缓存", "下载 NVIDIA 组件", "安装和校验组件", "启动游戏进程"];
+
+    fn label(self) -> &'static str {
+        Self::LABELS[self as usize]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgressState {
+    Idle,
+    Active(LaunchStage),
+    Complete,
+    Failed,
+}
+
+struct ProgressRow {
+    caption: HWND,
+    bar: HWND,
+    // None means that the task does not report a total yet.
+    percent: Cell<Option<u32>>,
+}
+
+impl ProgressRow {
+    fn set(&self, text: &str, percent: Option<u32>) {
+        set_text(self.caption, text);
+        let previous = self.percent.replace(percent);
+        // SAFETY: these controls are only updated on their owning GUI thread.
+        unsafe {
+            if previous.is_none() != percent.is_none() {
+                let styles = GetWindowLongPtrW(self.bar, GWL_STYLE);
+                if percent.is_none() {
+                    SetWindowLongPtrW(self.bar, GWL_STYLE, styles | PBS_MARQUEE as isize);
+                    SendMessageW(self.bar, PBM_SETMARQUEE, Some(WPARAM(1)), None);
+                } else {
+                    SendMessageW(self.bar, PBM_SETMARQUEE, Some(WPARAM(0)), None);
+                    SetWindowLongPtrW(self.bar, GWL_STYLE, styles & !(PBS_MARQUEE as isize));
+                }
+            }
+            if let Some(position) = percent {
+                SendMessageW(self.bar, PBM_SETPOS, Some(WPARAM(position as usize)), None);
+            }
+        }
+    }
+
+    fn color(&self, state: u32) {
+        // SAFETY: the state is one of the PBST_* values for a progress control.
+        unsafe { SendMessageW(self.bar, PBM_SETSTATE, Some(WPARAM(state as usize)), None) };
+    }
+}
+
+struct LaunchProgress {
+    stages: [ProgressRow; LaunchStage::LABELS.len()],
+    overall: ProgressRow,
+    state: Cell<ProgressState>,
+}
+
+impl LaunchProgress {
+    fn begin(&self) {
+        for (row, label) in self.stages.iter().zip(LaunchStage::LABELS) {
+            row.color(PBST_NORMAL);
+            row.set(&format!("{label} · 等待"), Some(0));
+        }
+        self.overall.color(PBST_NORMAL);
+        self.state.set(ProgressState::Idle);
+        self.active(LaunchStage::Check, "进行中", None);
+    }
+
+    fn set_stage(&self, stage: LaunchStage, status: &str, percent: Option<u32>) {
+        self.stages[stage as usize].set(&format!("{} · {status}", stage.label()), percent);
+    }
+
+    fn set_overall(&self, completed: usize, note: &str) {
+        let count = self.stages.len();
+        self.overall.set(
+            &format!("总启动进度 · {completed} / {count} 个阶段已处理{note}"),
+            Some((completed * 100 / count) as u32),
+        );
+    }
+
+    fn active(&self, stage: LaunchStage, status: &str, percent: Option<u32>) {
+        let previous = self.state.replace(ProgressState::Active(stage));
+        if previous != ProgressState::Active(stage) {
+            if let ProgressState::Active(previous) = previous {
+                self.set_stage(previous, "完成", Some(100));
+            }
+            self.set_overall(stage as usize, "");
+        }
+        self.set_stage(stage, status, percent);
+    }
+
+    fn update(&self, update: LaunchUpdate) {
+        use LaunchStage::{Download, Install, Start};
+
+        match update {
+            LaunchUpdate::PreparingNvidiaDownload => self.active(Download, "准备连接", None),
+            LaunchUpdate::NvidiaDownload(DownloadProgress { phase: DownloadPhase::Extract, .. }) => {
+                self.active(Install, "正在解压 NVIDIA 组件", None);
+            }
+            LaunchUpdate::NvidiaDownload(DownloadProgress { phase: DownloadPhase::Verify, .. })
+            | LaunchUpdate::VerifyingNvidia => self.active(Install, "正在校验 NVIDIA 组件", None),
+            LaunchUpdate::NvidiaDownload(progress) => {
+                let phase = match progress.phase {
+                    DownloadPhase::Inspect => "正在读取下载信息",
+                    DownloadPhase::Range => "按需下载",
+                    DownloadPhase::CurlArchive => "整包下载（curl）",
+                    DownloadPhase::PowerShellArchive => "整包下载（PowerShell）",
+                    DownloadPhase::Extract | DownloadPhase::Verify => unreachable!(),
+                };
+                let (status, percent) = download_status(phase, progress.received, progress.total);
+                self.active(Download, &status, percent);
+            }
+            LaunchUpdate::UsingInstalledNvidia => {
+                self.active(Install, "正在检查本机 Streamline 和 DLSS", None);
+                self.set_stage(Download, "跳过，使用本机组件", Some(100));
+            }
+            LaunchUpdate::UsingFidelityFx => {
+                self.active(Start, "正在创建进程", None);
+                self.set_stage(Download, "跳过，已选 FidelityFX", Some(100));
+                self.set_stage(Install, "跳过，已选 FidelityFX", Some(100));
+            }
+            LaunchUpdate::StartingGame => self.active(Start, "正在创建进程", None),
+            LaunchUpdate::GameStarted => {
+                self.state.set(ProgressState::Complete);
+                self.set_stage(Start, "已启动", Some(100));
+                self.set_overall(self.stages.len(), "");
+            }
+        }
+    }
+
+    fn fail(&self) {
+        if let ProgressState::Active(stage) = self.state.get() {
+            self.state.set(ProgressState::Failed);
+            let row = &self.stages[stage as usize];
+            let percent = row.percent.get().unwrap_or(0);
+            row.set(&format!("{} · 失败", window_text(row.caption)), Some(percent));
+            row.color(PBST_ERROR);
+            self.set_overall(stage as usize, " · 启动准备失败");
+            self.overall.color(PBST_ERROR);
+        }
+    }
+}
+
+fn download_status(phase: &str, received: u64, total: u64) -> (String, Option<u32>) {
+    const MIB: f64 = (1024 * 1024) as f64;
+    if total > 0 {
+        let percent = (u128::from(received.min(total)) * 100 / u128::from(total)) as u32;
+        (
+            format!("{phase} · {:.1} / {:.1} MiB（{percent}%）", received as f64 / MIB, total as f64 / MIB),
+            Some(percent),
+        )
+    } else if received > 0 {
+        (format!("{phase} · 已收到 {:.1} MiB", received as f64 / MIB), None)
+    } else {
+        (phase.to_owned(), None)
     }
 }
 
