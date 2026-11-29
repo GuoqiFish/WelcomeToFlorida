@@ -243,6 +243,11 @@ const SOURCE: &str = r#"
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#ifdef BOUND
+cbuffer Set : register(b0) {
+    float level; float constant; float strength;
+};
+#else
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -250,6 +255,7 @@ cbuffer Set : register(b0) {
     float jump;
 };
 Texture2D<float> depth : register(t0);
+#endif
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
@@ -260,12 +266,14 @@ RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
+#ifndef BOUND
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
+#endif
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
@@ -426,6 +434,30 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef BOUND
+RWTexture2D<float3> reflected : register(u0);
+[RootSignature("RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)")]
+[numthreads(8, 8, 1)]
+void bound_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 found = cells[CELLS].rgb;
+    if (strength > 0.0) {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 local = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        found = lerp(local, found, 0.2);
+    }
+    found *= level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 sky = reflected[at.xy];
+    sky = any(isnan(sky)) || any(isinf(sky)) ? 0.0 : max(sky, 0.0);
+    sky *= min(1.0, dot(found, LUMA) / max(dot(sky, LUMA), 1e-6));
+    reflected[at.xy] = lerp(found, sky, constant);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
@@ -545,6 +577,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    bound: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -553,30 +586,44 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(
+    device: &ID3D12Device,
+    buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+    with_bound: bool,
+) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
-    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+    let pipeline = |root: &mut Option<ID3D12RootSignature>, part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
-                root = Some(device.CreateRootSignature(0, &code)?);
+                *root = Some(device.CreateRootSignature(0, &code)?);
             }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
+                pRootSignature: std::mem::transmute_copy(&*root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             };
             device.CreateComputePipelineState(&desc)
         }
     };
-    let keep = pipeline("KEEP", s!("keep"))?;
-    let mean = pipeline("KEEP", s!("mean"))?;
-    let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
-    let raise = pipeline("RAISE", s!("raise"))?;
-    let air = pipeline("AIR", s!("clear_air"))?;
-    let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let keep = pipeline(&mut root, "KEEP", s!("keep"))?;
+    let mean = pipeline(&mut root, "KEEP", s!("mean"))?;
+    let place = pipeline(&mut root, "PLACE", s!("place"))?;
+    let gather = pipeline(&mut root, "GATHER", s!("gather"))?;
+    let raise = pipeline(&mut root, "RAISE", s!("raise"))?;
+    let air = pipeline(&mut root, "AIR", s!("clear_air"))?;
+    let reflect = pipeline(&mut root, "REFLECT", s!("reflect_light"))?;
+    let bound = if with_bound {
+        let mut bound_root = None;
+        pipeline(&mut bound_root, "BOUND", s!("bound_light"))
+            .inspect_err(|error| tracing::warn!(%error, "could not create the reflection pipeline for missing depth"))
+            .ok()
+            .zip(bound_root)
+            .map(|(pipeline, root)| (root, pipeline))
+    } else {
+        None
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -587,6 +634,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        bound,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -596,7 +644,7 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        make(&host.device, |bytes| host.uav_buffer(bytes), bound_asked())
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
@@ -612,6 +660,12 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn bound_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SPECULAR_BOUND").is_some_and(|value| value == "1"))
+}
 
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
@@ -635,6 +689,7 @@ struct Said {
     frames: AtomicU64,
     water: AtomicU64,
     not_ready: AtomicU64,
+    bound: AtomicU64,
     last_frame: AtomicU64,
     /// Bit 0 opaque surfaces, 1 alpha, 2 water, 3 others.
     layers: AtomicU64,
@@ -645,6 +700,7 @@ static SAID_MISS: Said = Said {
     frames: AtomicU64::new(0),
     water: AtomicU64::new(0),
     not_ready: AtomicU64::new(0),
+    bound: AtomicU64::new(0),
     last_frame: AtomicU64::new(u64::MAX),
     layers: AtomicU64::new(0),
 };
@@ -655,6 +711,7 @@ pub(crate) enum MissNote {
     Ran(u32),
     Water,
     NotReady,
+    Bound,
 }
 
 /// Counts what came of a dispatch of the miss program; every ten seconds an
@@ -680,6 +737,9 @@ pub(crate) fn note_miss(note: MissNote) {
         MissNote::NotReady => {
             s.not_ready.fetch_add(1, Relaxed);
         }
+        MissNote::Bound => {
+            s.bound.fetch_add(1, Relaxed);
+        }
     }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -703,14 +763,45 @@ pub(crate) fn note_miss(note: MissNote) {
         "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
          the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
-         and {} before a frame's light was kept left as the title had them",
+         and {} before a frame's light was kept left as the title had them; {} used the estimate without depth",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
         if named.is_empty() { "none".to_owned() } else { named.join(", ") },
         s.water.swap(0, Relaxed),
         s.not_ready.swap(0, Relaxed),
+        s.bound.swap(0, Relaxed),
     );
+}
+
+/// Apply the upstream PR #124 estimate when the title has no usable depth.
+pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) -> bool {
+    use AtomicOrdering::Relaxed;
+    if !bound_asked() || !KEPT.load(Relaxed) {
+        return false;
+    }
+    let Some(Specular { share, sky }) = specular() else { return false };
+    let Some(pass) = pass() else { return false };
+    let Some((root, pipeline)) = &pass.bound else { return false };
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    let gathered = if GATHERED.load(Relaxed) { 1.0_f32 } else { 0.0 };
+    let words = [share.to_bits(), sky.to_bits(), gathered.to_bits()];
+    let command = &list.list;
+    // SAFETY: the guest dispatch just wrote this UAV. This pipeline declares
+    // only the target UAV and the two retained lighting buffers.
+    unsafe {
+        uav_barrier(command);
+        command.SetComputeRootSignature(root);
+        command.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+        command.SetComputeRootDescriptorTable(1, image);
+        command.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
+        command.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
+        command.SetPipelineState(pipeline);
+        command.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        uav_barrier(command);
+    }
+    true
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -787,6 +878,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let gather = || {
             run(&pass.place, 8, 9, 1);
             run(&pass.gather, 5, 90, 1);
+            if bound_asked() {
+                GATHERED.store(true, Ordering::Relaxed);
+            }
         };
         match role {
             Role::Radiance => {
@@ -815,6 +909,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflection_without_depth_shader_compiles() {
+        let code = crate::host::compile(&format!("#define BOUND\n{SOURCE}"), s!("bound_light"), s!("cs_5_1"));
+        assert!(code.is_ok(), "{code:?}");
+    }
 
     #[test]
     fn settings() {
@@ -914,6 +1014,7 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        let passes = make(&host.device, |bytes| host.uav_buffer(bytes), true).expect("the ambient passes");
+        assert!(passes.bound.is_some(), "the reflection pass without depth must create its own root signature and PSO");
     }
 }

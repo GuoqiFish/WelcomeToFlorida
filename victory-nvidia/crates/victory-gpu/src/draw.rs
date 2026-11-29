@@ -3960,7 +3960,17 @@ impl State {
             }),
             Role::Radiance | Role::Air => image,
         };
+        let reflect_without_depth = |target: &D3D12_RESOURCE_DESC, image| {
+            role == Role::Miss
+                && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && target.Format.0 == 26
+                && crate::ambient::without_depth(list, image, [target.Width as u32, target.Height])
+        };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            if image.is_some_and(|(target, image)| reflect_without_depth(&target, image)) {
+                crate::ambient::note_miss(MissNote::Bound);
+                return true;
+            }
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -4021,6 +4031,10 @@ impl State {
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
         if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+            if reflect_without_depth(&of, image) {
+                crate::ambient::note_miss(MissNote::Bound);
+                return true;
+            }
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);

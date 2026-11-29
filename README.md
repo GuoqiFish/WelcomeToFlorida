@@ -10,6 +10,10 @@
 
 「打开日志目录」会打开 `%LOCALAPPDATA%\WelcomeToFlorida\logs`。每次启动会创建一个会话目录，记录启动配置、游戏和渲染输出、Streamline、下载及崩溃文本。「导出日志 ZIP」可将这些会话的文本日志打包，选好保存位置后即可把 ZIP 发给项目维护者。日志可能含本机目录名和设备型号，可先打开检查。
 
+启动器报错时，点击右下角「展开详情」可查看并复制最近一次错误的原因、相关路径和错误代码。游戏或组件安装失败时，详情会显示本次启动的日志目录和相关日志末尾。完整日志可通过「导出日志 ZIP」打包。
+
+**NVIDIA 组件安装失败。** 导出日志 ZIP，查看失败会话里的 `streamline-download.log`。可在「配置」中选择游戏原生 FidelityFX 并保存，跳过 NVIDIA 组件下载。需要 DLSS 时，从 [NVIDIA 官方发布页](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) 下载 `streamline-sdk-v2.14.16.zip` 并解压，在「配置 → Streamline」中选择包含 `sl.interposer.dll`、`sl.common.dll`、`sl.dlss.dll` 和 `nvngx_dlss.dll` 的 `bin\x64` 目录，然后保存配置。
+
 本地构建需要 Rustup、MSVC C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
 
 ```powershell

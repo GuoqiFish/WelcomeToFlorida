@@ -9,7 +9,10 @@ param(
     [string]$To = '',
     [switch]$DlssOnly
 )
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false  # curl failures are handled below
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
+if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'nvidia-sdk' }
 $sl = Join-Path $sdk 'Streamline'
@@ -18,18 +21,37 @@ $bin = Join-Path $sl 'bin\x64'
 $dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'nvngx_dlss.dll'
 if (!$DlssOnly) { $dlls += 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll' }
 
-# One file from a URL using the Windows copy of curl when available.
+function Write-Failure([string]$Stage, [Exception]$Failure) {
+    Write-Host "  $Stage failed."
+    for ($cause = $Failure; $null -ne $cause; $cause = $cause.InnerException) {
+        $code = if ($cause -is [Net.WebException]) { $cause.Status } else { '0x{0:X8}' -f $cause.HResult }
+        Write-Host "    [$code] $($cause.Message)"
+    }
+}
+
+# Download the archive with curl when available, then try Windows PowerShell
+# if curl cannot reach the server. The two can use different proxy settings.
 function Get-File([string]$Url, [string]$To) {
-    New-Item -ItemType Directory -Force (Split-Path $To) | Out-Null
+    New-Item -ItemType Directory -Force (Split-Path $To) -ErrorAction Stop | Out-Null
     $part = "$To.part"
     $curl = Join-Path ([Environment]::SystemDirectory) 'curl.exe'
-    if (Test-Path -LiteralPath $curl -PathType Leaf) {
-        & $curl --location --fail --silent --show-error --connect-timeout 30 --max-time 600 --output $part $Url
-        if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue; throw "could not get $Url" }
-    } else {
-        Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -TimeoutSec 600 -ErrorAction Stop
+    try {
+        $downloaded = $false
+        if (Test-Path -LiteralPath $curl -PathType Leaf) {
+            Write-Host '  Downloading the archive with curl.exe ...'
+            & $curl --location --fail --silent --show-error --connect-timeout 30 --max-time 600 --output $part $Url
+            $downloaded = $LASTEXITCODE -eq 0
+            if (!$downloaded) { Write-Host "  curl.exe exited with code $LASTEXITCODE." }
+        }
+        if (!$downloaded) {
+            Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue
+            Write-Host '  Downloading the archive with Windows PowerShell ...'
+            Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -TimeoutSec 600 -ErrorAction Stop
+        }
+        Move-Item -LiteralPath $part -Destination $To -Force -ErrorAction Stop
+    } finally {
+        Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue
     }
-    Move-Item -LiteralPath $part -Destination $To -Force -ErrorAction Stop
 }
 
 # Bytes first..last of a URL.
@@ -113,17 +135,22 @@ if (-not $missing) {
     Write-Host "  all there already: $bin"
 } else {
     $url = "https://github.com/NVIDIA-RTX/Streamline/releases/download/$StreamlineTag/streamline-sdk-$StreamlineTag.zip"
+    Write-Host "  Source: $url"
+    Write-Host "  Destination: $bin"
     $names = ($dlls | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $want = "(^|/)bin/x64/($names|[^/]*license[^/]*\.txt)$|^([^/]+/)?license\.txt$"
     try { [void](Get-FromZip $url $want $sl) }
-    catch { Write-Host "  Taking the files out of the archive in place did not work ($($_.Exception.Message))." }
+    catch { Write-Failure 'Downloading selected files with HTTP Range' $_.Exception }
     if (@($dlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bin $_) -PathType Leaf) })) {
         # The whole archive then (263 MB).
         Write-Host '  Getting the whole archive instead (263 MB) ...'
         $zip = Join-Path $sdk "streamline-sdk-$StreamlineTag.zip"
-        Get-File $url $zip
+        try { Get-File $url $zip }
+        catch { Write-Failure 'Downloading the Streamline archive' $_.Exception; throw }
         $into = Join-Path $sdk 'streamline-unpacked'
-        Expand-Archive -LiteralPath $zip -DestinationPath $into -Force -ErrorAction Stop
+        Write-Host "  Extracting the Streamline archive to $into ..."
+        try { Expand-Archive -LiteralPath $zip -DestinationPath $into -Force }
+        catch { Write-Failure 'Extracting the Streamline archive' $_.Exception; throw }
         $found = Get-ChildItem -LiteralPath $into -Recurse -Filter 'sl.interposer.dll' |
             Where-Object { $_.FullName -match '\\bin\\x64\\sl\.interposer\.dll$' -and $_.FullName -notmatch '\\development\\' } |
             Select-Object -First 1

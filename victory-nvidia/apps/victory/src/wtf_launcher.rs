@@ -3,8 +3,9 @@
 mod window;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
@@ -62,11 +63,11 @@ const LOG_NAMES: &[&str] = &[
 ];
 
 pub fn launch() -> Result<()> {
-    if let Err(error) = Paths::discover().and_then(window::run) {
-        window::show_error(None, &format!("启动器无法打开。\r\n\r\n{error:#}"));
-        return Err(error);
+    let result = Paths::discover().and_then(window::run);
+    if let Err(error) = &result {
+        window::show_fatal_error(&format!("启动器无法继续运行。\r\n\r\n{error:#}"));
     }
-    Ok(())
+    result
 }
 
 pub fn attach_cli_console() {
@@ -163,18 +164,29 @@ struct Settings {
 
 impl Settings {
     fn load(paths: &Paths) -> Result<Self> {
-        match fs::read_to_string(paths.config()) {
-            Ok(text) => toml::from_str(&text).context("无法读取启动器配置"),
+        let path = paths.config();
+        match fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text)
+                .with_context(|| format!("解析配置文件 {}", path.display()))
+                .context("配置格式无效。当前使用默认配置。"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error).context("无法打开启动器配置"),
+            Err(error) => Err(error)
+                .with_context(|| format!("读取配置文件 {}", path.display()))
+                .context("无法读取配置。当前使用默认配置。"),
         }
     }
 
     fn save(&self, paths: &Paths) -> Result<()> {
-        fs::create_dir_all(paths.root())?;
-        let mut file = tempfile::NamedTempFile::new_in(paths.root())?;
-        file.write_all(toml::to_string_pretty(self)?.as_bytes())?;
-        file.persist(paths.config()).context("无法保存启动器配置")?;
+        let path = paths.config();
+        let root = paths.root();
+        fs::create_dir_all(&root).with_context(|| format!("创建配置目录 {}", root.display()))?;
+        let mut file = tempfile::NamedTempFile::new_in(&root)
+            .with_context(|| format!("在 {} 创建临时配置文件", root.display()))?;
+        let text = toml::to_string_pretty(self).context("生成启动器配置 TOML")?;
+        file.write_all(text.as_bytes())
+            .with_context(|| format!("写入临时配置文件 {}", file.path().display()))?;
+        file.persist(&path)
+            .with_context(|| format!("写入配置文件 {}", path.display()))?;
         Ok(())
     }
 
@@ -186,6 +198,35 @@ impl Settings {
             cache_dir: self.cache_dir.clone().or(defaults.cache_dir),
             ..self.clone()
         }
+    }
+
+    fn game_executable(&self) -> Result<PathBuf> {
+        let game = self
+            .game_dir
+            .as_ref()
+            .context("无法判断游戏目录。")?
+            .join(play::GAME);
+        ensure!(
+            game.is_absolute(),
+            "游戏目录需要使用完整路径。\n游戏程序路径 {}",
+            game.display()
+        );
+        let metadata = fs::metadata(&game).map_err(|error| {
+            let summary = if error.kind() == io::ErrorKind::NotFound {
+                "未找到游戏。请在「配置」中选择游戏目录。"
+            } else {
+                "无法读取游戏程序。请检查游戏目录。"
+            };
+            anyhow::Error::from(error)
+                .context(format!("游戏程序路径 {}", game.display()))
+                .context(summary)
+        })?;
+        ensure!(
+            metadata.is_file(),
+            "游戏程序路径应指向文件。\n当前路径 {}",
+            game.display()
+        );
+        Ok(game)
     }
 
     fn upscaler_label(&self) -> &'static str {
@@ -228,19 +269,108 @@ fn now() -> String {
     )
 }
 
-fn start_game(paths: &Paths, settings: &Settings, show: impl Fn(&str)) -> Result<()> {
+#[derive(Debug)]
+struct ErrorReport {
+    summary: String,
+    details: String,
+}
+
+impl From<anyhow::Error> for ErrorReport {
+    fn from(error: anyhow::Error) -> Self {
+        let summary = error.to_string();
+        let summary = summary.lines().next().unwrap_or("操作失败。").to_owned();
+        let details = error
+            .chain()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Self { summary, details }
+    }
+}
+
+impl ErrorReport {
+    fn with_session(mut self, session: &Path) -> Self {
+        for name in [
+            CRASH_LOG,
+            STDERR_LOG,
+            DOWNLOAD_LOG,
+            STREAMLINE_LOG,
+            STDOUT_LOG,
+        ] {
+            match log_tail(&session.join(name)) {
+                Ok(Some(text)) => {
+                    let _ = write!(self.details, "\n\n{name}\n{text}");
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = write!(self.details, "\n\n无法读取 {name}\n{error}");
+                }
+            }
+        }
+        let _ = write!(
+            self.details,
+            "\n\n本次运行的日志目录\n{}",
+            session.display()
+        );
+        self
+    }
+}
+
+fn log_tail(path: &Path) -> io::Result<Option<String>> {
+    const LIMIT: u64 = 8 * 1024;
+
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let start = file.metadata()?.len().saturating_sub(LIMIT);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes)?;
+    let bytes = if start > 0 {
+        bytes
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(bytes.as_slice(), |line_end| &bytes[line_end + 1..])
+    } else {
+        bytes.as_slice()
+    };
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if start > 0 {
+        Ok(Some(format!("（显示日志末尾，完整内容可导出）\n{text}")))
+    } else {
+        Ok(Some(text.to_owned()))
+    }
+}
+
+fn start_game(paths: &Paths, settings: &Settings, show: impl Fn(&str)) -> Result<(), ErrorReport> {
     let logs = paths.logs();
-    fs::create_dir_all(&logs)?;
+    fs::create_dir_all(&logs)
+        .with_context(|| format!("创建目录 {}", logs.display()))
+        .context("无法创建启动日志目录。")?;
     let session = tempfile::Builder::new()
         .prefix(&format!("run-{}-", now()))
-        .tempdir_in(&logs)?
+        .tempdir_in(&logs)
+        .with_context(|| format!("在 {} 创建会话目录", logs.display()))
+        .context("无法创建本次启动的日志目录。")?
         .keep();
-    let mut log = File::create(session.join(LAUNCHER_LOG))?;
-    let result = run_game(paths, settings, &session, &mut log, show);
-    if let Err(error) = &result {
-        let _ = writeln!(log, "{} UTC  {error:#}", now());
-    }
-    result
+    let log = session.join(LAUNCHER_LOG);
+    File::create(&log)
+        .with_context(|| format!("创建文件 {}", log.display()))
+        .context("无法创建启动日志。")
+        .and_then(|mut log| {
+            let result = run_game(paths, settings, &session, &mut log, show);
+            if let Err(error) = &result {
+                let _ = writeln!(log, "{} UTC  {error:#}", now());
+            }
+            result
+        })
+        .map_err(|error| ErrorReport::from(error).with_session(&session))
 }
 
 fn run_game(
@@ -255,42 +385,54 @@ fn run_game(
         "{} UTC  WelcomeToFlorida {}",
         now(),
         env!("CARGO_PKG_VERSION")
-    )?;
+    )
+    .context("无法写入启动日志。")?;
     let settings = settings.resolved(paths);
     let profile = settings.launch_profile();
-    writeln!(log, "超分辨率 = {}", settings.upscaler_label())?;
-    let game = settings
-        .game_dir
-        .context("无法判断游戏目录")?
-        .join(play::GAME);
-    let data = settings.data_dir.context("无法判断存档目录")?;
-    let cache = settings.cache_dir.context("无法判断缓存目录")?;
+    let upscaler = settings.upscaler_label();
+    writeln!(log, "超分辨率 = {upscaler}").context("无法写入启动日志。")?;
+    let game = settings.game_executable()?;
+    let data = settings.data_dir.as_deref().context("无法判断存档目录。")?;
+    let cache = settings
+        .cache_dir
+        .as_deref()
+        .context("无法判断缓存目录。")?;
     writeln!(
         log,
         "游戏程序 = {}\n存档目录 = {}\n缓存目录 = {}",
         game.display(),
         data.display(),
         cache.display()
-    )?;
-    ensure!(
-        game.is_absolute() && game.is_file(),
-        "找不到 {}。请在配置中选择完整的游戏目录。",
-        game.display()
-    );
+    )
+    .context("无法写入启动日志。")?;
     ensure!(
         data.is_absolute() && cache.is_absolute(),
-        "存档和缓存目录需要使用完整路径。"
+        "存档和缓存目录需要使用完整路径。\n存档目录 {}\n缓存目录 {}",
+        data.display(),
+        cache.display()
     );
-    victory_core::ensure_outside_repo(&data)?;
-    victory_core::ensure_outside_repo(&cache)?;
-    fs::create_dir_all(&data).context("无法创建存档目录")?;
-    fs::create_dir_all(&cache).context("无法创建缓存目录")?;
-    let real_data = fs::canonicalize(&data)?.to_string_lossy().to_lowercase();
-    let real_cache = fs::canonicalize(&cache)?.to_string_lossy().to_lowercase();
+    victory_core::ensure_outside_repo(data).context("无法使用所选存档目录。")?;
+    victory_core::ensure_outside_repo(cache).context("无法使用所选缓存目录。")?;
+    fs::create_dir_all(data)
+        .with_context(|| format!("创建目录 {}", data.display()))
+        .context("无法创建存档目录。")?;
+    fs::create_dir_all(cache)
+        .with_context(|| format!("创建目录 {}", cache.display()))
+        .context("无法创建缓存目录。")?;
+    let real_data = fs::canonicalize(data)
+        .with_context(|| format!("解析目录 {}", data.display()))
+        .context("无法访问存档目录。")?;
+    let real_cache = fs::canonicalize(cache)
+        .with_context(|| format!("解析目录 {}", cache.display()))
+        .context("无法访问缓存目录。")?;
+    let compare_data = real_data.to_string_lossy().to_lowercase();
+    let compare_cache = real_cache.to_string_lossy().to_lowercase();
     ensure!(
-        !Path::new(&real_data).starts_with(&real_cache)
-            && !Path::new(&real_cache).starts_with(&real_data),
-        "存档和缓存需要使用互相独立的目录。"
+        !Path::new(&compare_data).starts_with(&compare_cache)
+            && !Path::new(&compare_cache).starts_with(&compare_data),
+        "存档和缓存需要使用互相独立的目录。\n存档目录 {}\n缓存目录 {}",
+        real_data.display(),
+        real_cache.display()
     );
 
     let mut command = Command::new(&paths.program);
@@ -314,7 +456,7 @@ fn run_game(
         }
     }
     for (name, value) in &profile {
-        writeln!(log, "{name}={value}")?;
+        writeln!(log, "{name}={value}").context("无法写入启动日志。")?;
     }
     command
         .envs(profile)
@@ -329,10 +471,14 @@ fn run_game(
         .env("VICTORY_CRASH_LOG", session.join(CRASH_LOG));
 
     // SAFETY: ownership of the job handle is transferred to OwnedHandle.
-    let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, GAME_JOB)?.0) };
+    let job = unsafe {
+        let handle = CreateJobObjectW(None, GAME_JOB).context("无法创建游戏进程跟踪对象。")?;
+        OwnedHandle::from_raw_handle(handle.0)
+    };
+    let active = active_processes(&job).context("无法检查现有游戏进程。")?;
     ensure!(
-        active_processes(&job)? == 0,
-        "已有游戏实例正在运行。请从游戏窗口退出后再试。"
+        active == 0,
+        "已有游戏实例正在运行。请从游戏窗口退出后再试。\n同一实例正在运行的进程数 {active}"
     );
 
     if !settings.fidelityfx {
@@ -341,23 +487,51 @@ fn run_game(
             .env("VICTORY_STREAMLINE_DIR", &streamline)
             .env("VICTORY_STREAMLINE_LOG", session)
             .env("VICTORY_STREAMLINE_LOG_VERBOSE", "0");
-        writeln!(log, "Streamline = {}", streamline.display())?;
+        writeln!(log, "Streamline = {}", streamline.display()).context("无法写入启动日志。")?;
     }
 
-    let mut game = command.spawn().context("无法启动游戏引擎")?;
+    let mut child = command
+        .spawn()
+        .with_context(|| {
+            format!(
+                "启动 {}，游戏程序 {}",
+                paths.program.display(),
+                game.display()
+            )
+        })
+        .context("无法启动游戏进程。")?;
     show("游戏进程已启动。首次运行需要建立着色器缓存，进度可在日志目录查看。");
-    let _ = writeln!(log, "{} UTC  游戏进程 PID {}", now(), game.id());
-    let status = game.wait().context("无法查询游戏退出状态")?;
+    let pid = child.id();
+    let _ = writeln!(log, "{} UTC  游戏进程 PID {pid}", now());
+    let status = child
+        .wait()
+        .with_context(|| format!("等待游戏进程 PID {pid} 退出"))
+        .context("无法查询游戏退出状态。")?;
     // The title can replace its own process. The replacement inherits the job and logs.
-    while active_processes(&job)? > 0 {
+    while active_processes(&job).context("无法检查游戏是否已退出。")? > 0 {
         thread::sleep(Duration::from_millis(250));
     }
-    writeln!(log, "{} UTC  游戏进程 {status}", now())?;
-    ensure!(
-        status.success() && !session.join(CRASH_LOG).is_file(),
-        "游戏异常退出（{status}）。可导出日志 ZIP 供诊断。"
-    );
-    Ok(())
+    let crash = session.join(CRASH_LOG).is_file();
+    let result = if status.success() && !crash {
+        Ok(())
+    } else {
+        let code = status.code().map_or_else(
+            || status.to_string(),
+            |code| format!("0x{:08X}", code as u32),
+        );
+        Err(anyhow!(
+            "游戏异常退出。\n游戏程序 {}\n超分辨率 {upscaler}\n初始游戏进程 PID {pid}\n退出代码 {code}{}",
+            game.display(),
+            if crash {
+                "\n本次运行生成了崩溃日志。"
+            } else {
+                ""
+            }
+        ))
+    };
+    let log_result =
+        writeln!(log, "{} UTC  游戏进程 {status}", now()).context("无法写入启动日志。");
+    result.and(log_result)
 }
 
 fn active_processes(job: &OwnedHandle) -> Result<u32> {
@@ -375,8 +549,13 @@ fn active_processes(job: &OwnedHandle) -> Result<u32> {
     Ok(info.ActiveProcesses)
 }
 
-fn append_log(path: PathBuf) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+fn append_log(path: PathBuf) -> Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("打开日志文件 {}", path.display()))
+        .context("无法写入启动日志。")
 }
 
 fn streamline_dir(
@@ -387,11 +566,7 @@ fn streamline_dir(
 ) -> Result<PathBuf> {
     let complete = |dir: &Path| DLSS_DLLS.iter().all(|dll| dir.join(dll).is_file());
     if let Some(dir) = chosen {
-        ensure!(
-            complete(dir),
-            "Streamline 目录缺少 DLSS 文件。请选择包含 {} 的目录。",
-            DLSS_DLLS.join("、")
-        );
+        check_streamline(dir).context("所选 Streamline 目录的 DLSS 文件不可用。")?;
         return Ok(dir.to_owned());
     }
     let target = paths.sdk();
@@ -407,13 +582,27 @@ fn streamline_dir(
     }
     show("正在从 NVIDIA 下载 Streamline 和 DLSS。首次启动需要联网。");
     let log = append_log(session.join(DOWNLOAD_LOG))?;
-    play::fetch(&target, Some(&log))
-        .context("NVIDIA 组件下载失败。请查看日志后重试，或在配置中选择已有目录。")?;
-    ensure!(
-        complete(&bin),
-        "下载结束后仍缺少 DLSS 文件。请查看下载日志。"
-    );
+    play::fetch(&target, Some(&log)).context("无法安装 NVIDIA 组件。")?;
+    check_streamline(&bin).context("下载结束后 DLSS 文件仍不可用。")?;
     Ok(bin)
+}
+
+fn check_streamline(dir: &Path) -> Result<()> {
+    let failures: Vec<_> = DLSS_DLLS
+        .iter()
+        .filter_map(|dll| match fs::metadata(dir.join(dll)) {
+            Ok(metadata) if metadata.is_file() => None,
+            Ok(_) => Some(format!("{dll} 应为文件")),
+            Err(error) => Some(format!("{dll}  {error}")),
+        })
+        .collect();
+    ensure!(
+        failures.is_empty(),
+        "Streamline 目录 {}\n{}",
+        dir.display(),
+        failures.join("\n")
+    );
+    Ok(())
 }
 
 fn export_logs(logs: &Path, destination: &Path) -> Result<usize> {
@@ -422,14 +611,27 @@ fn export_logs(logs: &Path, destination: &Path) -> Result<usize> {
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")),
-        "请将诊断日志保存为 .zip 文件。"
+        "请将诊断日志保存为 .zip 文件。\n所选文件 {}",
+        destination.display()
     );
-    let entries = fs::read_dir(logs).context("还没有可导出的启动日志")?;
+    let entries = fs::read_dir(logs).map_err(|error| {
+        let summary = if error.kind() == io::ErrorKind::NotFound {
+            "还没有可导出的启动日志。请先启动一次游戏。"
+        } else {
+            "无法读取日志目录。"
+        };
+        anyhow::Error::from(error)
+            .context(format!("日志目录 {}", logs.display()))
+            .context(summary)
+    })?;
     let mut sessions = Vec::new();
     for entry in entries {
-        let entry = entry?;
+        let entry =
+            entry.with_context(|| format!("无法列出日志目录。\n日志目录 {}", logs.display()))?;
         if entry.file_name().to_string_lossy().starts_with("run-") {
-            let metadata = fs::symlink_metadata(entry.path())?;
+            let metadata = fs::symlink_metadata(entry.path()).with_context(|| {
+                format!("无法访问日志会话。\n会话路径 {}", entry.path().display())
+            })?;
             if metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
             {
                 sessions.push(entry.path());
@@ -452,40 +654,67 @@ fn export_logs(logs: &Path, destination: &Path) -> Result<usize> {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(error).with_context(|| format!("无法读取 {}", path.display()));
+                    return Err(error).with_context(|| {
+                        format!("无法读取日志文件。\n日志文件 {}", path.display())
+                    });
                 }
             }
         }
     }
     ensure!(
         !files.is_empty(),
-        "还没有可导出的启动日志。请先启动一次游戏。"
+        "还没有可导出的启动日志。请先启动一次游戏。\n日志目录 {}",
+        logs.display()
     );
-    let directory = destination
-        .parent()
-        .ok_or_else(|| anyhow!("请选择用于保存 ZIP 的目录"))?;
-    victory_core::ensure_outside_repo(destination)?;
-    let mut temp =
-        tempfile::NamedTempFile::new_in(directory).context("无法在所选目录中写入 ZIP")?;
+    let directory = destination.parent().with_context(|| {
+        format!(
+            "请选择用于保存 ZIP 的目录。\n所选文件 {}",
+            destination.display()
+        )
+    })?;
+    victory_core::ensure_outside_repo(destination).context("无法在所选位置保存日志 ZIP。")?;
+    let mut temp = tempfile::NamedTempFile::new_in(directory)
+        .with_context(|| format!("无法创建临时日志 ZIP。\n所选目录 {}", directory.display()))?;
     let mut archive = zip::ZipWriter::new(temp.as_file_mut());
     for path in &files {
         let name = path
-            .strip_prefix(logs)?
+            .strip_prefix(logs)
+            .with_context(|| {
+                format!(
+                    "无法取得日志在 ZIP 中的文件名。\n日志文件 {}",
+                    path.display()
+                )
+            })?
             .to_string_lossy()
             .replace('\\', "/");
-        let file = File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
-        let length = file.metadata()?.len();
-        archive.start_file(
-            name,
-            zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated)
-                .large_file(length >= u64::from(u32::MAX)),
-        )?;
+        let file = File::open(path)
+            .with_context(|| format!("无法打开日志文件。\n日志文件 {}", path.display()))?;
+        let length = file
+            .metadata()
+            .with_context(|| format!("无法读取日志大小。\n日志文件 {}", path.display()))?
+            .len();
+        archive
+            .start_file(
+                name,
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .large_file(length >= u64::from(u32::MAX)),
+            )
+            .with_context(|| format!("无法在 ZIP 中创建日志条目。\n日志文件 {}", path.display()))?;
         // Snapshot the available portion even while the game is writing to it.
-        io::copy(&mut io::Read::take(file, length), &mut archive)?;
+        io::copy(&mut file.take(length), &mut archive).with_context(|| {
+            format!(
+                "无法将日志写入 ZIP。\n日志文件 {}\n所选文件 {}",
+                path.display(),
+                destination.display()
+            )
+        })?;
     }
-    archive.finish()?;
-    temp.persist(destination).context("无法保存日志 ZIP")?;
+    archive
+        .finish()
+        .with_context(|| format!("无法完成日志打包。\n所选文件 {}", destination.display()))?;
+    temp.persist(destination)
+        .with_context(|| format!("无法保存日志 ZIP。\n所选文件 {}", destination.display()))?;
     Ok(files.len())
 }
 
@@ -562,7 +791,8 @@ mod tests {
             local: fixture.path().join("本地 数据"),
         };
         let error = start_game(&paths, &Settings::default(), |_| {}).unwrap_err();
-        ensure!(error.to_string().contains(play::GAME));
+        assert_eq!(error.summary, "未找到游戏。请在「配置」中选择游戏目录。");
+        assert!(error.details.contains(play::GAME));
         assert!(!paths.local.join(r"WTFVI\Data").exists());
         let logs = paths.logs();
         let session = fs::read_dir(&logs)?
@@ -594,7 +824,7 @@ mod tests {
         zip.by_name(&format!("{prefix}/{LAUNCHER_LOG}"))?
             .read_to_string(&mut message)?;
         assert!(message.contains(play::GAME));
-        assert!(message.contains("找不到"));
+        assert!(message.contains("未找到"));
         let mut message = String::new();
         zip.by_name(&format!("{prefix}/{STDERR_LOG}"))?
             .read_to_string(&mut message)?;
@@ -605,6 +835,28 @@ mod tests {
                 zip::CompressionMethod::Deflated
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn error_details_include_current_session_and_bounded_log_excerpt() -> Result<()> {
+        let session = tempfile::tempdir()?;
+        fs::write(
+            session.path().join(DOWNLOAD_LOG),
+            format!("{}\nHTTP 503", "省略这行\n".repeat(4096)),
+        )?;
+        let report =
+            ErrorReport::from(anyhow!("下载脚本退出，代码 1").context("无法安装 NVIDIA 组件。"))
+                .with_session(session.path());
+        assert_eq!(report.summary, "无法安装 NVIDIA 组件。");
+        assert!(report.details.contains(&*session.path().to_string_lossy()));
+        assert!(report.details.contains("下载脚本退出，代码 1"));
+        assert!(report.details.contains(DOWNLOAD_LOG));
+        assert!(report.details.contains("HTTP 503"));
+        assert!(report.details.contains("显示日志末尾"));
+        assert!(report.details.len() < 10 * 1024);
+        assert!(!report.details.contains(STDERR_LOG));
+        assert!(!report.details.contains('\u{fffd}'));
         Ok(())
     }
 }

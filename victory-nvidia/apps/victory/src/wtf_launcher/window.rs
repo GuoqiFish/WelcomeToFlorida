@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,8 @@ use windows::{
         },
         Graphics::Gdi::{
             CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW, DEFAULT_CHARSET,
-            DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetSysColorBrush, HFONT, OUT_DEFAULT_PRECIS,
+            DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, GetSysColorBrush, HFONT,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
         },
         System::{
             Com::{
@@ -32,8 +34,8 @@ use windows::{
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
                 FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog,
-                IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
-                SIGDN_FILESYSPATH, ShellExecuteW,
+                IFileOpenDialog, IFileSaveDialog, IShellItem, SEE_MASK_FLAG_NO_UI,
+                SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, ShellExecuteExW,
             },
             WindowsAndMessaging::*,
         },
@@ -41,13 +43,15 @@ use windows::{
     core::{Error, HSTRING, Interface, PCWSTR, w},
 };
 
-use super::{DlssMode, Paths, Settings, export_logs, now, start_game};
+use super::{DlssMode, ErrorReport, Paths, Settings, export_logs, now, start_game};
 
 const TITLE: PCWSTR = w!("WelcomeToFlorida");
 const CLASS: PCWSTR = w!("WelcomeToFlorida.Launcher");
 const MUTEX: PCWSTR = w!("Local\\WelcomeToFlorida.Launcher");
 const WIDTH: i32 = 640;
 const MAIN_HEIGHT: i32 = 220;
+const DETAILS_HEIGHT: i32 = 472;
+const DETAILS_TOP: i32 = 218;
 const SETTINGS_HEIGHT: i32 = 512;
 const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
@@ -62,8 +66,10 @@ const CLOSE: u16 = 104;
 const SAVE: u16 = 105;
 const RESET: u16 = 106;
 const UPSCALER: u16 = 107;
+const DETAILS: u16 = 108;
 const BROWSE: u16 = 110;
 
+const DIRECTORY_LABELS: [&str; 4] = ["游戏目录", "存档目录", "缓存目录", "Streamline"];
 const UPSCALER_CHOICES: [(&str, Option<DlssMode>); 3] = [
     ("DLSS Quality (Q)", Some(DlssMode::Quality)),
     ("DLSS Performance (P)", Some(DlssMode::Performance)),
@@ -73,7 +79,7 @@ const UPSCALER_CHOICES: [(&str, Option<DlssMode>); 3] = [
 pub(super) fn run(paths: Paths) -> Result<()> {
     // SAFETY: the GUI owns this single-instance mutex handle until its message loop ends.
     let (_instance, already_running) = unsafe {
-        let handle = CreateMutexW(None, false, MUTEX)?;
+        let handle = CreateMutexW(None, false, MUTEX).context("无法检查启动器是否已运行。")?;
         let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
         (OwnedHandle::from_raw_handle(handle.0), already_running)
     };
@@ -89,40 +95,35 @@ pub(super) fn run(paths: Paths) -> Result<()> {
     }
 
     // SAFETY: native file dialogs use this GUI thread's STA for their lifetime.
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok() }
+        .context("无法初始化 Windows 文件选择服务。")?;
     let _apartment = Apartment;
-    let window = Window::open()?;
-    let (mut settings, message) = match Settings::load(&paths) {
+    let window = Window::open().context("无法创建启动器窗口。")?;
+    let mut settings = match Settings::load(&paths) {
         Ok(settings) => {
-            let found = settings
-                .resolved(&paths)
-                .game_dir
-                .is_some_and(|dir| dir.join(super::play::GAME).is_file());
-            let message = if found {
-                "已找到游戏，可以启动。"
-            } else {
-                "未找到游戏。请将启动器放到游戏根目录，或点击「配置」选择目录。"
-            };
-            (settings, message.into())
+            match settings.resolved(&paths).game_executable() {
+                Ok(_) => window.set_status("已找到游戏，可以启动。"),
+                Err(error) => window.show_error(error.into()),
+            }
+            settings
         }
-        Err(error) => (
-            Settings::default(),
-            format!("{error:#}。当前使用默认配置。"),
-        ),
+        Err(error) => {
+            window.show_error(error.into());
+            Settings::default()
+        }
     };
     window.set_profile(&settings);
-    set_text(window.status, &message);
     // SAFETY: the window and all of its controls belong to this thread.
     unsafe {
         let _ = ShowWindow(window.handle, SW_SHOW);
-        ensure!(
-            SetTimer(Some(window.handle), TIMER, 150, None) != 0,
-            "无法启动状态更新"
-        );
+        if SetTimer(Some(window.handle), TIMER, 150, None) == 0 {
+            return Err(Error::from_thread()).context("无法启动状态更新（SetTimer）。");
+        }
     }
 
     let (sender, receiver) = mpsc::channel();
     let mut editing = false;
+    let mut expanded = false;
     let mut game_busy = false;
     let mut export_busy = false;
     let mut hidden = false;
@@ -138,28 +139,26 @@ pub(super) fn run(paths: Paths) -> Result<()> {
         {
             for event in receiver.try_iter() {
                 match event {
-                    Event::Status(text) => set_text(window.status, &text),
+                    Event::Status(text) => window.set_status(&text),
                     Event::GameDone(result) => {
                         game_busy = false;
                         window.enable(window.start, true);
-                        show_result(
-                            window.status,
-                            result,
-                            "游戏已退出。可打开日志目录或导出诊断 ZIP。",
-                        );
+                        match result {
+                            Ok(()) => {
+                                window.set_status("游戏已退出。可打开日志目录或导出诊断 ZIP。")
+                            }
+                            Err(report) => window.show_error(report),
+                        }
                     }
                     Event::ExportDone(result, path) => {
                         export_busy = false;
                         window.enable(window.export, true);
                         match result {
-                            Ok(count) => set_text(
-                                window.status,
-                                &format!(
-                                    "已导出 {count} 个日志文件。可以将 ZIP 发给项目维护者。\r\n{}",
-                                    path.display()
-                                ),
-                            ),
-                            Err(error) => set_text(window.status, &format!("{error:#}")),
+                            Ok(count) => window.set_status(&format!(
+                                "已导出 {count} 个日志文件。可以将 ZIP 发给项目维护者。\r\n{}",
+                                path.display()
+                            )),
+                            Err(error) => window.show_error(error.into()),
                         }
                     }
                 }
@@ -169,51 +168,61 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                 && !export_busy
                 && !unsafe { IsWindowVisible(window.handle) }.as_bool()
             {
-                unsafe { DestroyWindow(window.handle)? };
+                unsafe { DestroyWindow(window.handle) }.context("无法关闭启动器窗口。")?;
             }
         } else if message.hwnd == window.handle && message.message == ACTION {
             let outcome = match message.wParam.0 as u16 {
-                START if !game_busy => {
-                    game_busy = true;
-                    window.enable(window.start, false);
-                    set_text(window.status, "正在检查游戏、存档和图形组件…");
-                    spawn_game(paths.clone(), settings.clone(), sender.clone());
-                    Ok(())
-                }
+                START if !game_busy => spawn_game(paths.clone(), settings.clone(), sender.clone())
+                    .map(|()| {
+                        game_busy = true;
+                        window.enable(window.start, false);
+                        window.set_status("正在检查游戏、存档和图形组件…");
+                    }),
                 CONFIGURE => {
-                    editing = !editing;
-                    if editing {
+                    let next_editing = expanded || !editing;
+                    if next_editing && !editing {
                         window.fill_settings(&settings.resolved(&paths));
                     }
-                    window.toggle_settings(editing)
+                    window.layout(next_editing, false).map(|()| {
+                        editing = next_editing;
+                        expanded = false;
+                    })
                 }
-                SAVE if editing => window.read_settings(&paths).and_then(|updated| {
-                    updated.save(&paths)?;
+                DETAILS => window
+                    .layout(editing, !expanded)
+                    .map(|()| expanded = !expanded),
+                SAVE if editing && !expanded => window.read_settings(&paths).and_then(|updated| {
+                    updated.save(&paths).context("无法保存启动器配置。")?;
                     settings = updated;
                     window.set_profile(&settings);
+                    window.set_status("配置已保存，下次启动游戏时生效。");
+                    window.layout(false, false)?;
                     editing = false;
-                    window.toggle_settings(false)?;
-                    set_text(window.status, "配置已保存，下次启动游戏时生效。");
                     Ok(())
                 }),
-                RESET if editing => {
+                RESET if editing && !expanded => {
                     window.fill_settings(&paths.defaults());
                     Ok(())
                 }
                 OPEN_LOGS => open_logs(window.handle, &paths.logs()),
-                EXPORT if !export_busy => pick_zip(window.handle, &paths.logs()).map(|chosen| {
-                    if let Some(path) = chosen {
-                        export_busy = true;
-                        window.enable(window.export, false);
-                        set_text(window.status, "正在打包文本日志…");
-                        let sender = sender.clone();
-                        let logs = paths.logs();
-                        std::thread::spawn(move || {
-                            let result = export_logs(&logs, &path);
-                            let _ = sender.send(Event::ExportDone(result, path));
-                        });
-                    }
-                }),
+                EXPORT if !export_busy => pick_zip(window.handle, &paths.logs())
+                    .context("无法选择日志 ZIP 的保存位置。")
+                    .and_then(|chosen| {
+                        if let Some(path) = chosen {
+                            let sender = sender.clone();
+                            let logs = paths.logs();
+                            std::thread::Builder::new()
+                                .spawn(move || {
+                                    let result = export_logs(&logs, &path);
+                                    let _ = sender.send(Event::ExportDone(result, path));
+                                })
+                                .context("无法启动日志导出任务。")?;
+                            export_busy = true;
+                            window.enable(window.export, false);
+                            window.set_status("正在打包文本日志…");
+                        }
+                        Ok(())
+                    }),
                 CLOSE if game_busy || export_busy => {
                     hidden = true;
                     unsafe {
@@ -221,19 +230,22 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                     }
                     Ok(())
                 }
-                CLOSE => unsafe { DestroyWindow(window.handle) }.map_err(Into::into),
-                id if editing && (BROWSE..BROWSE + 4).contains(&id) => {
-                    let field = window.fields[usize::from(id - BROWSE)];
-                    pick_folder(window.handle, &window_text(field)).map(|chosen| {
-                        if let Some(path) = chosen {
-                            set_text(field, &path.to_string_lossy());
-                        }
-                    })
+                CLOSE => unsafe { DestroyWindow(window.handle) }.context("无法关闭启动器窗口。"),
+                id if editing && !expanded && (BROWSE..BROWSE + 4).contains(&id) => {
+                    let index = usize::from(id - BROWSE);
+                    let field = window.fields[index];
+                    pick_folder(window.handle, &window_text(field))
+                        .with_context(|| format!("无法浏览{}。", DIRECTORY_LABELS[index]))
+                        .map(|chosen| {
+                            if let Some(path) = chosen {
+                                set_text(field, &path.to_string_lossy());
+                            }
+                        })
                 }
                 _ => Ok(()),
             };
             if let Err(error) = outcome {
-                set_text(window.status, &format!("{error:#}"));
+                window.show_error(error.into());
             }
         } else {
             // SAFETY: native controls receive Tab, Shift+Tab and keyboard activation through this loop.
@@ -250,17 +262,20 @@ pub(super) fn run(paths: Paths) -> Result<()> {
 
 enum Event {
     Status(String),
-    GameDone(Result<()>),
+    GameDone(Result<(), ErrorReport>),
     ExportDone(Result<usize>, PathBuf),
 }
 
-fn spawn_game(paths: Paths, settings: Settings, sender: Sender<Event>) {
-    std::thread::spawn(move || {
-        let result = start_game(&paths, &settings, |text| {
-            let _ = sender.send(Event::Status(text.to_owned()));
-        });
-        let _ = sender.send(Event::GameDone(result));
-    });
+fn spawn_game(paths: Paths, settings: Settings, sender: Sender<Event>) -> Result<()> {
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = start_game(&paths, &settings, |text| {
+                let _ = sender.send(Event::Status(text.to_owned()));
+            });
+            let _ = sender.send(Event::GameDone(result));
+        })
+        .context("无法创建游戏启动任务。")?;
+    Ok(())
 }
 
 struct Window {
@@ -270,6 +285,8 @@ struct Window {
     configure: HWND,
     export: HWND,
     status: HWND,
+    details_toggle: HWND,
+    details: HWND,
     upscaler: HWND,
     fields: [HWND; 4],
     settings_controls: Vec<HWND>,
@@ -378,22 +395,34 @@ impl Window {
             let configure = button("配置…", CONFIGURE, [181, 102, 114, 34], true, 0)?;
             button("打开日志目录", OPEN_LOGS, [305, 102, 143, 34], true, 0)?;
             let export = button("导出日志 ZIP…", EXPORT, [458, 102, 156, 34], true, 0)?;
+            let status_styles = WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32;
             let status = make(
                 w!("EDIT"),
                 "",
                 0,
-                [26, 153, 588, 51],
-                WS_VISIBLE.0
-                    | WS_TABSTOP.0
-                    | WS_VSCROLL.0
-                    | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                [26, 153, 464, 51],
+                WS_VISIBLE.0 | status_styles,
+                WS_EX_CLIENTEDGE,
+            )?;
+            let details_toggle = button(
+                "展开详情",
+                DETAILS,
+                [500, 170, 114, 34],
+                true,
+                WS_DISABLED.0,
+            )?;
+            let details = make(
+                w!("EDIT"),
+                "",
+                0,
+                [26, DETAILS_TOP, 588, DETAILS_HEIGHT - DETAILS_TOP - 16],
+                status_styles,
                 WS_EX_CLIENTEDGE,
             )?;
 
             let mut settings_controls = vec![label("启动配置", 0, [26, 227, 165, 24], false)?];
             let mut fields = [HWND::default(); 4];
-            let labels = ["游戏目录", "存档目录", "缓存目录", "Streamline"];
-            for (index, text) in labels.into_iter().enumerate() {
+            for (index, text) in DIRECTORY_LABELS.into_iter().enumerate() {
                 let y = 259 + index as i32 * 41;
                 settings_controls.push(label(text, 0, [26, y + 6, 111, 23], false)?);
                 let field = make(
@@ -431,7 +460,11 @@ impl Window {
                     None,
                     Some(LPARAM(text.as_ptr() as isize)),
                 );
-                ensure!(result.0 >= 0, "无法添加超分辨率选项。");
+                ensure!(
+                    result.0 >= 0,
+                    "无法添加超分辨率选项 {text}（CB_ADDSTRING 返回 {}）。",
+                    result.0
+                );
             }
             settings_controls.push(upscaler);
             settings_controls.push(button("恢复默认", RESET, [384, 465, 107, 30], false, 0)?);
@@ -443,6 +476,8 @@ impl Window {
                 configure,
                 export,
                 status,
+                details_toggle,
+                details,
                 upscaler,
                 fields,
                 settings_controls,
@@ -467,30 +502,108 @@ impl Window {
         );
     }
 
-    fn toggle_settings(&self, show: bool) -> Result<()> {
-        let [width, height] =
-            dimensions(if show { SETTINGS_HEIGHT } else { MAIN_HEIGHT }, self.dpi)?;
+    fn set_status(&self, text: &str) {
+        set_text(self.status, text);
+    }
+
+    fn show_error(&self, report: ErrorReport) {
+        self.set_status(&report.summary);
+        let details = report
+            .details
+            .replace('\0', "")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
+        set_text(self.details, &format!("最近一次错误\r\n\r\n{details}"));
+        self.enable(self.details_toggle, true);
+    }
+
+    fn layout(&self, editing: bool, expanded: bool) -> Result<()> {
+        self.resize(editing, expanded)
+            .context("无法调整启动器窗口。")?;
+        set_text(
+            self.configure,
+            if editing && !expanded {
+                "收起配置"
+            } else {
+                "配置…"
+            },
+        );
+        set_text(
+            self.details_toggle,
+            if expanded {
+                "收起详情"
+            } else {
+                "展开详情"
+            },
+        );
+        Ok(())
+    }
+
+    fn resize(&self, editing: bool, expanded: bool) -> Result<()> {
+        let client_height = if expanded {
+            DETAILS_HEIGHT
+        } else if editing {
+            SETTINGS_HEIGHT
+        } else {
+            MAIN_HEIGHT
+        };
+        let [width, mut height] = dimensions(client_height, self.dpi)?;
         // SAFETY: the bounds and controls refer to this window and are updated on its thread.
         unsafe {
+            let monitor = MonitorFromWindow(self.handle, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return Err(Error::from_thread()).context("无法读取显示器工作区域。");
+            }
+            let work = info.rcWork;
+            if expanded {
+                height = height.min(work.bottom - work.top);
+            }
             let mut rect = RECT::default();
             GetWindowRect(self.handle, &mut rect)?;
+            let x = rect
+                .left
+                .clamp(work.left, (work.right - width).max(work.left));
             let y = rect
                 .top
-                .min((GetSystemMetrics(SM_CYSCREEN) - height - scale(36, self.dpi)).max(0));
+                .clamp(work.top, (work.bottom - height).max(work.top));
             SetWindowPos(
                 self.handle,
                 None,
-                rect.left,
+                x,
                 y,
                 width,
                 height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
-            for control in &self.settings_controls {
-                let _ = ShowWindow(*control, if show { SW_SHOW } else { SW_HIDE });
+            if expanded {
+                let mut client = RECT::default();
+                GetClientRect(self.handle, &mut client)?;
+                SetWindowPos(
+                    self.details,
+                    None,
+                    0,
+                    0,
+                    scale(588, self.dpi),
+                    (client.bottom - scale(DETAILS_TOP + 16, self.dpi)).max(scale(36, self.dpi)),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
             }
+            for control in &self.settings_controls {
+                let _ = ShowWindow(
+                    *control,
+                    if editing && !expanded {
+                        SW_SHOWNA
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+            let _ = ShowWindow(self.details, if expanded { SW_SHOWNA } else { SW_HIDE });
         }
-        set_text(self.configure, if show { "收起配置" } else { "配置…" });
         Ok(())
     }
 
@@ -521,14 +634,19 @@ impl Window {
     }
 
     fn read_settings(&self, paths: &Paths) -> Result<Settings> {
-        let read = |index, label, default| -> Result<Option<PathBuf>> {
+        let read = |index: usize, default| -> Result<Option<PathBuf>> {
+            let label = DIRECTORY_LABELS[index];
             let path = window_text(self.fields[index]);
             let path = path.trim().trim_matches('"');
             if path.is_empty() {
                 return Ok(None);
             }
             let path = PathBuf::from(path);
-            ensure!(path.is_absolute(), "{label}需要使用完整路径。");
+            ensure!(
+                path.is_absolute(),
+                "{label}需要使用完整路径。\n输入的路径 {}",
+                path.display()
+            );
             Ok((Some(&path) != default).then_some(path))
         };
         let defaults = paths.defaults();
@@ -536,12 +654,12 @@ impl Window {
         let selection = unsafe { SendMessageW(self.upscaler, CB_GETCURSEL, None, None) }.0;
         let &(_, dlss_mode) = UPSCALER_CHOICES
             .get(selection as usize)
-            .context("请选择超分辨率模式。")?;
+            .with_context(|| format!("请选择超分辨率模式。\n当前选项索引 {selection}"))?;
         Ok(Settings {
-            game_dir: read(0, "游戏目录", defaults.game_dir.as_ref())?,
-            data_dir: read(1, "存档目录", defaults.data_dir.as_ref())?,
-            cache_dir: read(2, "缓存目录", defaults.cache_dir.as_ref())?,
-            streamline_dir: read(3, "Streamline", None)?,
+            game_dir: read(0, defaults.game_dir.as_ref())?,
+            data_dir: read(1, defaults.data_dir.as_ref())?,
+            cache_dir: read(2, defaults.cache_dir.as_ref())?,
+            streamline_dir: read(3, None)?,
             fidelityfx: dlss_mode.is_none(),
             dlss_mode: dlss_mode.unwrap_or_default(),
         })
@@ -652,55 +770,50 @@ fn window_text(hwnd: HWND) -> String {
     }
 }
 
-fn show_result(status: HWND, result: Result<()>, success: &str) {
-    match result {
-        Ok(()) => set_text(status, success),
-        Err(error) => set_text(status, &format!("{error:#}")),
-    }
-}
-
-pub(super) fn show_error(parent: Option<HWND>, text: &str) {
+pub(super) fn show_fatal_error(text: &str) {
     // SAFETY: text is kept alive for the duration of the modal message box.
     unsafe {
-        MessageBoxW(parent, &HSTRING::from(text), TITLE, MB_OK | MB_ICONERROR);
+        MessageBoxW(None, &HSTRING::from(text), TITLE, MB_OK | MB_ICONERROR);
     }
 }
 
 fn open_logs(hwnd: HWND, logs: &Path) -> Result<()> {
-    std::fs::create_dir_all(logs).context("无法创建日志目录")?;
-    // SAFETY: the directory path is a native string and no shell command is composed from it.
-    let status = unsafe {
-        ShellExecuteW(
-            Some(hwnd),
-            w!("open"),
-            &HSTRING::from(logs.as_os_str()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
+    std::fs::create_dir_all(logs)
+        .with_context(|| format!("创建目录 {}", logs.display()))
+        .context("无法创建日志目录。")?;
+    let directory = HSTRING::from(logs.as_os_str());
+    let mut request = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        hwnd,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(directory.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
     };
-    ensure!(
-        status.0 as usize > 32,
-        "无法打开日志目录 {}",
-        logs.display()
-    );
-    Ok(())
+    // SAFETY: the request and directory string are valid for this call on the COM thread.
+    unsafe { ShellExecuteExW(&mut request) }
+        .with_context(|| format!("无法打开日志目录。\n路径 {}", logs.display()))
 }
 
 fn pick_folder(hwnd: HWND, current: &str) -> Result<Option<PathBuf>> {
     // SAFETY: COM is initialized on this thread, which owns the parent of this modal dialog.
     unsafe {
-        let picker: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        picker.SetOptions(
-            picker.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
-        )?;
+        let picker: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+            .context("创建 Windows 目录选择窗口")?;
+        picker
+            .SetOptions(
+                picker.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+            )
+            .context("设置目录选择窗口选项")?;
         picker.SetTitle(w!("选择目录"))?;
         if !current.is_empty()
             && let Ok(folder) =
                 SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(current), None)
         {
-            picker.SetFolder(&folder)?;
+            picker
+                .SetFolder(&folder)
+                .with_context(|| format!("打开目录 {}", current))?;
         }
         chosen_path(hwnd, &picker.cast()?)
     }
@@ -709,11 +822,13 @@ fn pick_folder(hwnd: HWND, current: &str) -> Result<Option<PathBuf>> {
 fn pick_zip(hwnd: HWND, logs: &Path) -> Result<Option<PathBuf>> {
     // SAFETY: the dialog's filters and COM interfaces remain alive while it is shown.
     unsafe {
-        let picker: IFileSaveDialog =
-            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        picker.SetOptions(
-            picker.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR,
-        )?;
+        let picker: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
+            .context("创建 Windows 文件保存窗口")?;
+        picker
+            .SetOptions(
+                picker.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR,
+            )
+            .context("设置文件保存窗口选项")?;
         picker.SetTitle(w!("导出诊断日志 ZIP"))?;
         picker.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("ZIP 压缩文件"),
@@ -727,7 +842,9 @@ fn pick_zip(hwnd: HWND, logs: &Path) -> Result<Option<PathBuf>> {
         if let Ok(folder) =
             SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(logs.as_os_str()), None)
         {
-            picker.SetFolder(&folder)?;
+            picker
+                .SetFolder(&folder)
+                .with_context(|| format!("打开目录 {}", logs.display()))?;
         }
         chosen_path(hwnd, &picker.cast()?)
     }
@@ -741,7 +858,11 @@ fn chosen_path(hwnd: HWND, picker: &IFileDialog) -> Result<Option<PathBuf>> {
             Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
             Err(error) => return Err(error).context("无法打开文件选择窗口"),
         }
-        let raw = picker.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let raw = picker
+            .GetResult()
+            .context("无法取得文件选择结果")?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .context("无法取得所选路径")?;
         let path = OsString::from_wide(raw.as_wide());
         CoTaskMemFree(Some(raw.0.cast()));
         Ok(Some(PathBuf::from(path)))

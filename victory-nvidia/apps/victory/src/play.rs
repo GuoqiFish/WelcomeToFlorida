@@ -277,11 +277,11 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 pub(crate) fn fetch(to: &Path, log: Option<&std::fs::File>) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
-    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    std::fs::create_dir_all(to).with_context(|| format!("创建 NVIDIA 组件目录 {}", to.display()))?;
     let script = to.join(format!("get-nvidia-sdks-{}.ps1", std::process::id()));
     let powershell = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
-        .context("cannot locate Windows PowerShell (SystemRoot is unset)")?
+        .context("无法定位 Windows PowerShell（缺少 SystemRoot）")?
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut command = std::process::Command::new(powershell);
     command
@@ -298,13 +298,18 @@ pub(crate) fn fetch(to: &Path, log: Option<&std::fs::File>) -> Result<()> {
             .stdout(log.try_clone()?)
             .stderr(log.try_clone()?);
     }
-    std::fs::write(&script, FETCH).with_context(|| format!("writing {}", script.display()))?;
+    std::fs::write(&script, FETCH).with_context(|| format!("写入下载脚本 {}", script.display()))?;
     let status = command.status();
     let _ = std::fs::remove_file(&script);
+    let status = status.with_context(|| {
+        format!("无法启动 Windows PowerShell {}", command.get_program().display())
+    })?;
+    anyhow::ensure!(status.success(), "NVIDIA 下载脚本退出（{status}）");
+    let bin = to.join("Streamline").join("bin").join("x64");
     anyhow::ensure!(
-        status.context("starting Windows PowerShell")?.success()
-            && has_streamline(&to.join("Streamline").join("bin").join("x64")),
-        "NVIDIA's files did not arrive (see download output above)"
+        has_streamline(&bin),
+        "下载脚本已退出，但 {} 缺少 sl.interposer.dll",
+        bin.display()
     );
     Ok(())
 }
