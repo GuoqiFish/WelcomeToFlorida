@@ -3844,7 +3844,7 @@ impl State {
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            Some((desc, heap.gpu_handle((start + offset * 4) / 32), resource))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -3903,7 +3903,7 @@ impl State {
                 .filter(|u| u.kind == kind && u.root == RootType::Table)
                 .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
                 .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
-                .find(|(desc, _)| fits(desc))
+                .find(|(desc, ..)| fits(desc))
         };
         let image = match role {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
@@ -3926,17 +3926,17 @@ impl State {
         };
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
-                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                let size = image.as_ref().map(|(d, ..)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
             }),
             Role::Miss => usual_depth(MISS_DEPTH)
-                .filter(|(d, _)| {
-                    image.as_ref().is_some_and(|(i, _)| {
+                .filter(|(d, ..)| {
+                    image.as_ref().is_some_and(|(i, ..)| {
                         d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
                     })
                 })
                 .or_else(|| {
-                let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                let half = image.as_ref().map(|(d, ..)| (d.Width, d.Height));
                 // The picture's depth: twice the rays' image each way (run
                 // final-4: a looser match took another depth texture, which the
                 // size check then refused, "another image").
@@ -3966,8 +3966,8 @@ impl State {
                 && target.Format.0 == 26
                 && crate::ambient::without_depth(list, image, [target.Width as u32, target.Height])
         };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
-            if image.is_some_and(|(target, image)| reflect_without_depth(&target, image)) {
+        let (Some((of, image, _)), Some((seen, depth, depth_resource))) = (image, depth) else {
+            if image.is_some_and(|(target, image, _)| reflect_without_depth(&target, image)) {
                 crate::ambient::note_miss(MissNote::Bound);
                 return true;
             }
@@ -3987,7 +3987,7 @@ impl State {
                         .map(|u| {
                             let at = (u.slot, u.table_offset_dwords);
                             match entry(u.kind, at) {
-                                Some((d, _)) => format!(
+                                Some((d, ..)) => format!(
                                     "{:?}{:?} {}x{} f{} dim{}{}",
                                     u.kind,
                                     at,
@@ -4040,6 +4040,16 @@ impl State {
                 crate::ambient::note_miss(MissNote::NotReady);
             }
             return false;
+        }
+        // These two passes sample the chosen depth. A depth target can also
+        // remain bound for read-only depth tests in the title's next draw.
+        if matches!(role, Role::Resolve | Role::Miss) {
+            let state = if seen.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+                DEPTH_READ | SHADER_RESOURCE
+            } else {
+                SHADER_RESOURCE
+            };
+            crate::list::ensure_state(list, depth_resource as This, state);
         }
         let ran = crate::ambient::after(list, role, &Views {
             image,
