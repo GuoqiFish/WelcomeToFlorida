@@ -12,11 +12,16 @@
 //! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
 //! turns into the layer's switches; the others are the switches themselves.
+//! The standalone launcher handles restart requests through its session file
+//! and owns the upscaler, console profile and frame generation settings.
 //!
 //! In every build, as the stats panel is. Drawn as
 //! that panel is: white text on a black box, copied onto the swap chain's
 //! buffer, in the middle of the picture.
 
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -73,7 +78,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: &[("0", "OFF"), ("1", "ON")], live: false },
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "OFF (NO DARK BLOCKS)"), ("1", "ON (GREEN, DARK BLOCKS)")], live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: "HEAT HAZE AND DECAL DEFRAG", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
@@ -89,8 +94,18 @@ const ITEMS: &[Item] = &[
 /// The lines after the settings.
 const ACTIONS: [&str; 4] = ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
 
+/// A setting the standalone launcher can apply directly to the renderer.
+pub fn is_menu_renderer_setting(name: &str, value: &str) -> bool {
+    !name.starts_with("VICTORY_MENU_")
+        && ITEMS.iter().any(|item| item.var == name && index_of(item, value).is_some())
+}
+
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
+}
+
+fn settings_path() -> Option<PathBuf> {
+    std::env::var_os("VICTORY_MENU_FILE").filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
@@ -252,6 +267,7 @@ impl Buffers {
 
 /// The menu of a presenter.
 pub(super) struct Menu {
+    items: Vec<&'static Item>,
     /// The values chosen, by item (as at start until changed).
     values: Vec<String>,
     /// The values at start.
@@ -274,8 +290,16 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false }
+        let standalone = std::env::var_os("VICTORY_MENU_RESTART_FILE").is_some();
+        let items: Vec<_> = ITEMS.iter().filter(|item| {
+            !standalone || !item.var.starts_with("VICTORY_MENU_") || item.var == "VICTORY_MENU_FPS"
+        }).collect();
+        let values = items.iter().map(|item| get(item.var)).collect();
+        Self::with_items(items, values)
+    }
+
+    fn with_items(items: Vec<&'static Item>, values: Vec<String>) -> Self {
+        Menu { items, started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false }
     }
 
     fn open() -> bool {
@@ -283,7 +307,7 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
-        let total = ITEMS.len() + ACTIONS.len();
+        let total = self.items.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
             "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
@@ -292,13 +316,13 @@ impl Menu {
         ];
         for row in first..(first + ROWS).min(total) {
             let cursor = if row == self.at { '>' } else { ' ' };
-            let line = if let Some(item) = ITEMS.get(row) {
+            let line = if let Some(item) = self.items.get(row) {
                 let value = &self.values[row];
                 let shown = index_of(item, value).map_or(value.to_ascii_uppercase(), |i| item.values[i].1.to_owned());
                 let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
                 format!("{cursor} {:<27} < {shown} >{mark}", item.label)
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                format!("{cursor} {}", ACTIONS[row - self.items.len()])
             };
             out.push(line.chars().take(COLUMNS as usize).collect());
         }
@@ -312,7 +336,7 @@ impl Menu {
 
     /// Changes item `i` by `step` (+1 / -1) through its values.
     fn change(&mut self, i: usize, step: isize) {
-        let item = &ITEMS[i];
+        let item = self.items[i];
         let n = item.values.len() as isize;
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
@@ -325,7 +349,7 @@ impl Menu {
 
     /// A setting the build reads at each use: changed in this run's environment at once.
     fn apply_live(&self, i: usize) {
-        let (var, value) = (ITEMS[i].var, &self.values[i]);
+        let (var, value) = (self.items[i].var, &self.values[i]);
         // SAFETY: the variables changed here are read by this build with
         // std::env::var at each use; Windows' environment block is locked by
         // the process heap's routines, and std holds its own lock.
@@ -347,45 +371,65 @@ impl Menu {
 
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
-        let Some(path) = std::env::var_os("VICTORY_MENU_FILE") else {
-            self.note = "NO SETTINGS FILE: START WITH VICTORY PLAY".to_owned();
+        let Some(path) = settings_path() else {
+            tracing::warn!("settings menu: VICTORY_MENU_FILE was not provided by the launcher");
+            self.note = "NO SETTINGS PATH: USE THE LAUNCHER TO START THE GAME".to_owned();
             return false;
         };
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
-            .filter(|(k, _)| k.starts_with("VICTORY_"))
-            .collect();
-        for (i, item) in ITEMS.iter().enumerate() {
-            if self.values[i] == self.started[i] {
-                continue;
-            }
-            kept.retain(|(k, _)| k != item.var);
-            kept.push((item.var.to_owned(), self.values[i].clone()));
-        }
-        let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
-        for (k, v) in &kept {
-            text.push_str(&format!("{k}={v}\r\n"));
-        }
-        match std::fs::write(&path, text) {
+        match self.write_settings(&path) {
             Ok(()) => {
-                tracing::info!(path = %std::path::Path::new(&path).display(), "settings menu: saved");
-                self.started = self.values.clone();
+                tracing::info!(path = %path.display(), "settings menu: saved");
+                self.started.clone_from(&self.values);
                 self.note = "SAVED. APPLIES AT THE NEXT START".to_owned();
                 true
             }
             Err(e) => {
-                tracing::warn!(error = %e, "settings menu: not saved");
-                self.note = "COULD NOT SAVE THE SETTINGS FILE".to_owned();
+                tracing::warn!(path = %path.display(), error = %e, "settings menu: not saved");
+                self.note = "COULD NOT SAVE SETTINGS. SEE THE GAME LOG".to_owned();
                 false
             }
         }
     }
 
+    fn write_settings(&self, path: &Path) -> io::Result<()> {
+        let existing = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let mut kept: Vec<_> = existing
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim(), v.trim())))
+            .filter(|(k, _)| k.starts_with("VICTORY_"))
+            .collect();
+        for (i, item) in self.items.iter().enumerate() {
+            if self.values[i] == self.started[i] {
+                continue;
+            }
+            kept.retain(|(k, _)| *k != item.var);
+            kept.push((item.var, &self.values[i]));
+        }
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+        write!(file, "# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n")?;
+        for (k, v) in &kept {
+            write!(file, "{k}={v}\r\n")?;
+        }
+        file.persist(path)?;
+        Ok(())
+    }
+
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
     fn restart(&mut self) {
         use std::os::windows::process::CommandExt;
+        if let Some(request) = std::env::var_os("VICTORY_MENU_RESTART_FILE") {
+            if let Err(e) = fs::write(&request, b"") {
+                tracing::warn!(path = %Path::new(&request).display(), error = %e, "settings menu: restart request failed");
+                self.note = "SAVED, BUT THE RESTART FAILED. SEE THE GAME LOG".to_owned();
+                return;
+            }
+            tracing::info!("settings menu: requested restart through the launcher");
+            Self::exit_for_restart();
+        }
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
@@ -401,14 +445,7 @@ impl Menu {
         {
             Ok(_) => {
                 tracing::info!(command, "settings menu: restarting");
-                // Ended at once: std::process::exit runs the DLLs' unloading, which with
-                // Streamline loaded did not come back (a windowless leftover process).
-                // SAFETY: this process, with nothing of its own left to save.
-                unsafe {
-                    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
-                std::process::exit(0);
+                Self::exit_for_restart();
             }
             Err(e) => {
                 tracing::warn!(error = %e, "settings menu: restart failed");
@@ -417,11 +454,31 @@ impl Menu {
         }
     }
 
+    fn exit_for_restart() -> ! {
+        // End at once: unloading Streamline can leave a windowless process behind.
+        // SAFETY: the menu has finished saving and is ending its own process.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+        std::process::exit(0);
+    }
+
     /// Removes the settings file: the launcher's own settings at the next start.
     fn reset(&mut self) {
-        if let Some(path) = std::env::var_os("VICTORY_MENU_FILE") {
-            let _ = std::fs::remove_file(path);
+        let Some(path) = settings_path() else {
+            tracing::warn!("settings menu: VICTORY_MENU_FILE was not provided by the launcher");
+            self.note = "NO SETTINGS PATH: USE THE LAUNCHER TO START THE GAME".to_owned();
+            return;
+        };
+        if let Err(e) = fs::remove_file(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), error = %e, "settings menu: not reset");
+            self.note = "COULD NOT RESET SETTINGS. SEE THE GAME LOG".to_owned();
+            return;
         }
+        self.values.clone_from(&self.started);
         self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
     }
 
@@ -431,7 +488,7 @@ impl Menu {
         if pressed.is_empty() {
             return;
         }
-        let total = ITEMS.len() + ACTIONS.len();
+        let total = self.items.len() + ACTIONS.len();
         for vk in pressed {
             let open = Self::open();
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {
@@ -446,10 +503,10 @@ impl Menu {
             match vk {
                 VK_UP => self.at = (self.at + total - 1) % total,
                 VK_DOWN => self.at = (self.at + 1) % total,
-                VK_LEFT if self.at < ITEMS.len() => self.change(self.at, -1),
-                VK_RIGHT if self.at < ITEMS.len() => self.change(self.at, 1),
-                VK_RETURN if self.at < ITEMS.len() => self.change(self.at, 1),
-                VK_RETURN => match self.at - ITEMS.len() {
+                VK_LEFT if self.at < self.items.len() => self.change(self.at, -1),
+                VK_RIGHT if self.at < self.items.len() => self.change(self.at, 1),
+                VK_RETURN if self.at < self.items.len() => self.change(self.at, 1),
+                VK_RETURN => match self.at - self.items.len() {
                     0 => {
                         if self.save() {
                             self.restart();
@@ -542,8 +599,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
-        menu.started = menu.values.clone();
+        let mut menu = Menu::with_items(ITEMS.iter().collect(), vec![String::new(); ITEMS.len()]);
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
             for line in menu.lines() {
@@ -557,8 +613,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
-        menu.started = menu.values.clone();
+        let mut menu = Menu::with_items(ITEMS.iter().collect(), ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
         let n = ITEMS[0].values.len();
         for _ in 0..n {
             menu.change(0, 1);
@@ -566,5 +621,29 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    #[test]
+    fn save_creates_settings_and_preserves_previously_saved_values() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("设置.txt");
+        let items: Vec<_> = ITEMS.iter().filter(|item| {
+            matches!(item.var, "VICTORY_AMBIENT" | "VICTORY_AMBIENT_SPECULAR")
+        }).collect();
+        let mut menu = Menu::with_items(items, vec!["0.8".to_owned(), "1".to_owned()]);
+        menu.change(0, 1);
+        menu.write_settings(&path)?;
+        menu.started.clone_from(&menu.values);
+        menu.change(1, 1);
+        menu.write_settings(&path)?;
+        let contents = fs::read_to_string(&path)?;
+        assert!(contents.contains("VICTORY_AMBIENT=1\r\n"));
+        assert!(contents.contains("VICTORY_AMBIENT_SPECULAR=\r\n"));
+
+        // If the previous file is unreadable, leave it intact for diagnosis.
+        fs::write(&path, [0xff])?;
+        assert_eq!(menu.write_settings(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path)?, [0xff]);
+        Ok(())
     }
 }

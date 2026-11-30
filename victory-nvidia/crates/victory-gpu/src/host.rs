@@ -3842,6 +3842,7 @@ mod card_steps;
 pub(crate) mod indirects;
 mod font;
 mod menu;
+pub use menu::is_menu_renderer_setting;
 mod panel;
 mod place;
 mod send;

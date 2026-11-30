@@ -40,6 +40,7 @@ use crate::play;
 const PROFILE: &str = include_str!("../../../scripts/wtf-series-s-dlss.txt");
 const GAME_JOB: windows::core::PCWSTR = w!("Local\\WelcomeToFlorida.Game");
 const GAME_WORKER: &str = "WTF_LAUNCHER_GAME_JOB";
+const MENU_RESTART_REQUEST: &str = "menu-restart.request";
 const STREAMLINE_BIN: &str = r"Streamline\bin\x64";
 const DLSS_DLLS: &[&str] = &[
     "sl.interposer.dll",
@@ -140,6 +141,10 @@ impl Paths {
 
     fn config(&self) -> PathBuf {
         self.root().join("launcher.toml")
+    }
+
+    fn menu_file(&self) -> PathBuf {
+        self.root().join("victory-settings.txt")
     }
 }
 
@@ -260,6 +265,32 @@ impl Settings {
     }
 }
 
+fn menu_overrides(path: &Path, profile: &mut BTreeMap<String, String>) -> Result<()> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("读取 F1 设置文件 {}", path.display()));
+        }
+    };
+    for (name, value) in play::parse_menu(&text) {
+        if name == "VICTORY_MENU_FPS" {
+            if let Ok(fps @ (30 | 60 | 120 | 1000)) = value.parse::<u32>() {
+                let interval = (1_000_000 + fps / 2) / fps;
+                profile.insert("VICTORY_FRAME_INTERVAL_US".to_owned(), interval.to_string());
+                profile.insert(name, value);
+            }
+        } else if victory_hle::is_menu_renderer_setting(&name, &value) {
+            if value.is_empty() {
+                profile.remove(&name);
+            } else {
+                profile.insert(name, value);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn now() -> String {
     play::stamp(
         SystemTime::now()
@@ -350,6 +381,7 @@ fn log_tail(path: &Path) -> io::Result<Option<String>> {
 
 #[derive(Clone, Copy)]
 enum LaunchUpdate {
+    RestartingFromMenu,
     PreparingNvidiaDownload,
     NvidiaDownload(play::DownloadProgress),
     UsingInstalledNvidia,
@@ -364,6 +396,19 @@ fn start_game(
     settings: &Settings,
     report_progress: impl Fn(LaunchUpdate),
 ) -> Result<(), ErrorReport> {
+    let mut settings = settings.clone();
+    while start_game_session(paths, &settings, &report_progress)? {
+        report_progress(LaunchUpdate::RestartingFromMenu);
+        settings = Settings::load(paths)?;
+    }
+    Ok(())
+}
+
+fn start_game_session(
+    paths: &Paths,
+    settings: &Settings,
+    report_progress: impl Fn(LaunchUpdate),
+) -> Result<bool, ErrorReport> {
     let logs = paths.logs();
     fs::create_dir_all(&logs)
         .with_context(|| format!("创建目录 {}", logs.display()))
@@ -394,7 +439,7 @@ fn run_game(
     session: &Path,
     log: &mut File,
     report_progress: impl Fn(LaunchUpdate),
-) -> Result<()> {
+) -> Result<bool> {
     writeln!(
         log,
         "{} UTC  WelcomeToFlorida {}",
@@ -403,9 +448,25 @@ fn run_game(
     )
     .context("无法写入启动日志。")?;
     let settings = settings.resolved(paths);
-    let profile = settings.launch_profile();
+    let menu_file = paths.menu_file();
+    let restart_request = session.join(MENU_RESTART_REQUEST);
+    let mut profile: BTreeMap<_, _> = settings
+        .launch_profile()
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    profile.extend([
+        ("VICTORY_FPS_LINE".to_owned(), "1".to_owned()),
+        ("VICTORY_PANEL".to_owned(), "0".to_owned()),
+        ("VICTORY_MENU_FPS".to_owned(), "30".to_owned()),
+    ]);
     let upscaler = settings.upscaler_label();
     writeln!(log, "超分辨率 = {upscaler}").context("无法写入启动日志。")?;
+    writeln!(log, "F1 设置文件 = {}", menu_file.display()).context("无法写入启动日志。")?;
+    if let Err(error) = menu_overrides(&menu_file, &mut profile) {
+        writeln!(log, "无法读取 F1 设置，使用启动器预设。{error:#}")
+            .context("无法写入启动日志。")?;
+    }
     let game = settings.game_executable()?;
     let data = settings.data_dir.as_deref().context("无法判断存档目录。")?;
     let cache = settings
@@ -483,6 +544,8 @@ fn run_game(
         )
         .env("VICTORY_DATA_DIR", data)
         .env("VICTORY_CACHE_DIR", cache)
+        .env("VICTORY_MENU_FILE", &menu_file)
+        .env("VICTORY_MENU_RESTART_FILE", &restart_request)
         .env("VICTORY_CRASH_LOG", session.join(CRASH_LOG));
 
     // SAFETY: ownership of the job handle is transferred to OwnedHandle.
@@ -554,7 +617,17 @@ fn run_game(
     };
     let log_result =
         writeln!(log, "{} UTC  游戏进程 {status}", now()).context("无法写入启动日志。");
-    result.and(log_result)
+    result.and(log_result)?;
+    if restart_request
+        .try_exists()
+        .context("无法检查 F1 重启请求。")?
+    {
+        fs::remove_file(&restart_request).context("无法清理已处理的 F1 重启请求。")?;
+        writeln!(log, "{} UTC  F1 菜单请求重启游戏", now())
+            .context("无法写入启动日志。")?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn active_processes(job: &OwnedHandle) -> Result<u32> {
@@ -814,6 +887,47 @@ mod tests {
         assert_eq!(profile["VICTORY_DLSS_MODE"], "quality");
         assert_eq!(profile["VICTORY_STREAMLINE_PRESENT"], "0");
         assert_eq!(profile["VICTORY_FSR_PATH"], "1");
+        Ok(())
+    }
+
+    #[test]
+    fn f1_settings_override_renderer_defaults_without_changing_launcher_options() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("victory-settings.txt");
+        let settings = Settings {
+            dlss_mode: DlssMode::Performance,
+            ..Settings::default()
+        };
+        let mut profile: BTreeMap<_, _> = settings
+            .launch_profile()
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        let defaults = profile.clone();
+        menu_overrides(&path, &mut profile)?;
+        assert_eq!(profile, defaults);
+        fs::write(&path, "\
+            VICTORY_FPS_LINE=0\n\
+            VICTORY_AMBIENT=0.5\n\
+            VICTORY_AMBIENT=1\n\
+            VICTORY_AMBIENT_SPECULAR=\n\
+            VICTORY_MENU_FPS=60\n\
+            VICTORY_MENU_FPS=0\n\
+            VICTORY_DLSS_MODE=quality\n\
+            VICTORY_MENU_DLSS=off\n\
+            VICTORY_MENU_CONSOLE=series-x\n\
+            VICTORY_FRAMEGEN=1\n\
+            VICTORY_DATA_DIR=bad-path\n")?;
+        menu_overrides(&path, &mut profile)?;
+        assert_eq!(profile["VICTORY_FPS_LINE"], "0");
+        assert_eq!(profile["VICTORY_AMBIENT"], "1");
+        assert!(!profile.contains_key("VICTORY_AMBIENT_SPECULAR"));
+        assert_eq!(profile["VICTORY_MENU_FPS"], "60");
+        assert_eq!(profile["VICTORY_FRAME_INTERVAL_US"], "16667");
+        assert_eq!(profile["VICTORY_DLSS_MODE"], "performance");
+        assert_eq!(profile["VICTORY_FRAMEGEN"], "0");
+        assert!(!profile.contains_key("VICTORY_MENU_CONSOLE"));
+        assert!(!profile.contains_key("VICTORY_DATA_DIR"));
         Ok(())
     }
 

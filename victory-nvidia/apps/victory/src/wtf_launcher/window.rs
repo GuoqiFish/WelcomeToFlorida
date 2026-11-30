@@ -152,8 +152,10 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                 match event {
                     Event::GameProgress(update) => {
                         window.progress.update(update);
-                        if matches!(update, LaunchUpdate::GameStarted) {
-                            window.set_status("游戏进程已启动。首次运行需要建立着色器缓存，进度可在日志目录查看。");
+                        match update {
+                            LaunchUpdate::RestartingFromMenu => window.set_status("已保存 F1 设置，正在重新启动游戏…"),
+                            LaunchUpdate::GameStarted => window.set_status("游戏进程已启动。首次运行需要建立着色器缓存，进度可在日志目录查看。"),
+                            _ => {}
                         }
                     }
                     Event::GameDone(result) => {
@@ -844,6 +846,7 @@ impl LaunchProgress {
         use LaunchStage::{Download, Install, Start};
 
         match update {
+            LaunchUpdate::RestartingFromMenu => self.begin(),
             LaunchUpdate::PreparingNvidiaDownload => self.active(Download, "准备连接", None),
             LaunchUpdate::NvidiaDownload(DownloadProgress { phase: DownloadPhase::Extract, .. }) => {
                 self.active(Install, "正在解压 NVIDIA 组件", None);
