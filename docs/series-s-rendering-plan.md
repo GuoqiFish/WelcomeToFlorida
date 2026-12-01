@@ -252,6 +252,10 @@ RTX 5060 Laptop（621.01）实测 D3D12 `OPTIONS5` 返回 DXR 1.2，并能取得
 
 隔离诊断引擎构建通过，SHA-256 前缀为 `68AF5E89`，已确认二进制包含硬件 DXR 和实显帧标记入口。日常游戏仍占用同一张卡，采样为 7,586 MiB、99% GPU 利用率，待该实例退出后执行两侧 PSO 预热及前台对照。见 `runtime-upstream-dxr-traced-20261201` 与 `hardware-dxr-capability-20261201/upstream-traced-build.log`。
 
+日常实例退出后用 RTX 5060 Laptop 的 D3D12 驱动创建 3 个实际着色器的根签名及计算管线。屏幕探针 `9ac4b1d124bf5473`、辐照度缓存 `5f13c9550dc4ab39` 和反射 `0fa0a1fcb90a8d21` 均通过，三个调用都报告 DXR 1.2。同一屏幕探针在 WARP DXR 1.1 上根签名成功，计算管线返回参数错误。上述测试未提交游戏的加速结构或调度。见 `hardware-dxr-capability-20261201/ray-rtx-pso-debug.log` 和 `ray-warp-tier-and-pso.log`。
+
+核对发现，上游 `warm` 会补入启动器默认环境，直接 `run` 原先没有这一步。隔离候选让两处复用同一默认值，明确采用 Series S、关闭帧生成并保留面部处理着色器。两份暖缓存的清单只差硬件光追开关。3,121 条 PSO 引用的 3,025 份着色器已打包供 CPU 单线程预转译。CPU 路径使用已测的 Wave32 和描述符上限 999,999，无需打开 D3D12 设备。驱动实际复用率以预热日志为准。
+
 已有的无光追完整路线有 160 条进程 DXGI 本地预算采样，预算余量中位数为 -13.5 MiB。固定室外步行段的七条采样中位数为 47 MiB，最低为 -6 MiB。上游 DXR 以本地预算的 10% 作为 BLAS 管理额度，仅按该路线同期预算折算即约 683–695 MiB。额度是管理目标，实际占用还取决于几何、TLAS 及暂存。复测须同步核对实际 BLAS 驱逐和纹理缺失。见 `hardware-dxr-capability-20261201/baseline-dxgi-headroom.json`。
 
 参考未合入的 #4756，WTF 新增默认关闭的 `VICTORY_TEXTURE_FAST_QUEUE=1`，可从两个 PowerShell 启动入口用 `-TextureFastQueue` 选择。存在本轮待上传纹理时，将已上传且无原地改写记录的内容复查排在后面。现有的 mip 优先额度、已知动态纹理复查、上传预算及纹理摘要保持原策略。上游单项固定路线试验报告待服务数量由 9,433 降至 2,951。本机隔离 128 列表轮曾采到 7,715 个到期待处理项。需用手机和货架相同机位核对重入镜细节，用室外系列实显帧核对 P95。[纹理上传顺序](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/4756)
