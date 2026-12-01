@@ -126,12 +126,25 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut payload = Vec::new();
+    let (bits, next) = read_frame_into(data, start, &mut payload)?;
+    Some(Frame { data: payload, bits, start, next })
+}
+
+/// Gathers one frame into reusable storage. On success returns its bit
+/// length and the next frame position. The caller discards the contents on failure.
+pub fn read_frame_into(
+    data: &[u8],
+    start: usize,
+    out: &mut Vec<u8>,
+) -> Option<(usize, Option<usize>)> {
+    out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    out.reserve(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start };
     for _ in 0..bits / 8 {
         out.push(cursor.byte()?);
@@ -140,14 +153,7 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     if tail != 0 {
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
-    let end = cursor.pos;
-    let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
-        bits,
-        start,
-        next,
-    })
+    Some((bits, next_frame(data, start, cursor.pos)))
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
@@ -1497,6 +1503,14 @@ mod tests {
         assert_eq!(c.bits, 60);
         // C was packet 1's only frame: the next would be in packet 2.
         assert_eq!(c.next, None);
+
+        let mut scratch = Vec::with_capacity(b.data.len());
+        let reserved = scratch.as_ptr();
+        for frame in [&b, &a, &c] {
+            assert_eq!(read_frame_into(&data, frame.start, &mut scratch), Some((frame.bits, frame.next)));
+            assert_eq!(scratch, frame.data);
+            assert_eq!(scratch.as_ptr(), reserved);
+        }
     }
 
     /// Deterministic noise: xorshift64, as in BCPack's noise test.
