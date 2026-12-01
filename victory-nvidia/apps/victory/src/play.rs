@@ -342,7 +342,7 @@ impl FetchOutput<'_> {
 }
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
-pub(crate) fn fetch(to: &Path, output: Option<FetchOutput<'_>>) -> Result<()> {
+pub(crate) fn fetch(to: &Path, dlss_only: bool, output: Option<FetchOutput<'_>>) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
     std::fs::create_dir_all(to).with_context(|| format!("创建 NVIDIA 组件目录 {}", to.display()))?;
@@ -357,10 +357,13 @@ pub(crate) fn fetch(to: &Path, output: Option<FetchOutput<'_>>) -> Result<()> {
         .arg(&script)
         .arg("-To")
         .arg(to);
+    if dlss_only {
+        command.arg("-DlssOnly");
+    }
     let reader = if output.is_some() {
         let (reader, writer) = std::io::pipe().context("创建 NVIDIA 下载输出管道")?;
         command
-            .args(["-DlssOnly", "-ReportProgress"])
+            .arg("-ReportProgress")
             .current_dir(to)
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .stdin(std::process::Stdio::null())
@@ -400,7 +403,7 @@ pub(crate) fn fetch(to: &Path, output: Option<FetchOutput<'_>>) -> Result<()> {
 pub(crate) fn get_dlss() -> Result<()> {
     let to = nvidia_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
-    fetch(&to, None)
+    fetch(&to, false, None)
 }
 
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
@@ -421,7 +424,7 @@ fn offer_dlss() {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `victory get-dlss` fetches them\r\n");
         println!("Not downloaded. `victory get-dlss` does it later; the title runs with its own upscaling.");
-    } else if let Err(e) = fetch(&to, None) {
+    } else if let Err(e) = fetch(&to, false, None) {
         println!("{e:#}; the title runs without DLSS and frame generation.");
     }
 }

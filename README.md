@@ -8,6 +8,8 @@
 
 「配置」可以修改游戏、存档、缓存和 Streamline 目录。「超分辨率」可选 DLSS Quality（Q，默认）、DLSS Performance（P）或游戏原生 FidelityFX。以 1080p 输出时，Q 的目标内部渲染分辨率为 1280×720，P 为 960×540。若 Q 启动时崩溃，可以选 P 复测。点击「保存配置」后，下次启动游戏时生效。每次启动的所选模式都会写入诊断日志。Streamline 目录留空会优先使用本机已有的组件，缺失时从 NVIDIA 下载 Streamline 2.14.16 和 DLSS。
 
+「帧生成」可选关闭（默认）或 2× 至 6×，在 DLSS Quality 和 Performance 下可用，保存后下次启动生效。实际倍率由显卡和驱动决定。Windows 需开启硬件加速 GPU 调度。启动日志记录请求倍率，游戏日志记录 Streamline 的支持情况和实际倍率。[NVIDIA Streamline 帧生成文档](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuideDLSS_G.md)
+
 游戏中按 F1 可调整渲染选项。「SAVE FOR NEXT START」保存到 `%LOCALAPPDATA%\WelcomeToFlorida\victory-settings.txt`，下次通过单文件启动器启动时自动加载。「SAVE AND RESTART NOW」保存后重新启动游戏。「RESET ALL TO PLAY DEFAULTS」清除 F1 设置，下次启动时恢复启动器预设。DLSS 和 FidelityFX 通过启动器的「配置」切换。
 
 点击「启动游戏」后，界面分别显示检查目录、下载 NVIDIA 组件、安装校验和启动进程的进度。下载会显示已接收大小，获取到总大小时也会显示百分比。连接、解压等没有百分比的阶段会滚动显示等待状态。已有合用组件或选择 FidelityFX 时，对应阶段会标记为跳过。总进度按已处理的阶段计算，游戏进程启动后达到 100%。
@@ -17,6 +19,8 @@
 启动器报错时，点击右下角「展开详情」可查看并复制最近一次错误的原因、相关路径和错误代码。游戏或组件安装失败时，详情会显示本次启动的日志目录和相关日志末尾。完整日志可通过「导出日志 ZIP」打包。
 
 **NVIDIA 组件安装失败。** 导出日志 ZIP，查看失败会话里的 `streamline-download.log`。可在「配置」中选择游戏原生 FidelityFX 并保存，跳过 NVIDIA 组件下载。需要 DLSS 时，从 [NVIDIA 官方发布页](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) 下载 `streamline-sdk-v2.14.16.zip` 并解压，在「配置 → Streamline」中选择包含 `sl.interposer.dll`、`sl.common.dll`、`sl.dlss.dll` 和 `nvngx_dlss.dll` 的 `bin\x64` 目录，然后保存配置。
+
+开启帧生成还需要同一 SDK 目录中的 `sl.dlss_g.dll`、`sl.reflex.dll`、`sl.pcl.dll` 和 `nvngx_dlssg.dll`。Streamline 目录留空时，启动器会在启动阶段下载并校验所需组件。
 
 本地构建需要 Rustup、MSVC C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
 

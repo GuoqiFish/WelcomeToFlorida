@@ -48,6 +48,12 @@ const DLSS_DLLS: &[&str] = &[
     "sl.dlss.dll",
     "nvngx_dlss.dll",
 ];
+const FRAME_GENERATION_DLLS: &[&str] = &[
+    "sl.dlss_g.dll",
+    "sl.reflex.dll",
+    "sl.pcl.dll",
+    "nvngx_dlssg.dll",
+];
 const LAUNCHER_LOG: &str = "launcher.log";
 const DOWNLOAD_LOG: &str = "streamline-download.log";
 const STDOUT_LOG: &str = "game-stdout.log";
@@ -156,6 +162,42 @@ enum DlssMode {
     Performance,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+enum FrameGeneration {
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "2x")]
+    X2,
+    #[serde(rename = "3x")]
+    X3,
+    #[serde(rename = "4x")]
+    X4,
+    #[serde(rename = "5x")]
+    X5,
+    #[serde(rename = "6x")]
+    X6,
+}
+
+impl FrameGeneration {
+    const OPTIONS: [Self; 6] = [Self::Off, Self::X2, Self::X3, Self::X4, Self::X5, Self::X6];
+
+    fn multiplier(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::X2 => Some("2"),
+            Self::X3 => Some("3"),
+            Self::X4 => Some("4"),
+            Self::X5 => Some("5"),
+            Self::X6 => Some("6"),
+        }
+    }
+
+    fn label(self) -> String {
+        self.multiplier().map_or_else(|| "关闭".to_owned(), |times| format!("{times}×"))
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Settings {
@@ -165,6 +207,7 @@ struct Settings {
     streamline_dir: Option<PathBuf>,
     fidelityfx: bool,
     dlss_mode: DlssMode,
+    frame_generation: FrameGeneration,
 }
 
 impl Settings {
@@ -242,6 +285,14 @@ impl Settings {
         }
     }
 
+    fn frame_generation(&self) -> FrameGeneration {
+        if self.fidelityfx {
+            FrameGeneration::Off
+        } else {
+            self.frame_generation
+        }
+    }
+
     fn launch_profile(&self) -> BTreeMap<&'static str, &'static str> {
         let mut profile: BTreeMap<_, _> = PROFILE
             .lines()
@@ -261,6 +312,13 @@ impl Settings {
             (false, DlssMode::Performance) => Mode::Performance,
         };
         profile.insert("VICTORY_DLSS_MODE", mode.name());
+        if let Some(times) = self.frame_generation().multiplier() {
+            profile.extend([
+                ("VICTORY_FRAMEGEN", "1"),
+                ("VICTORY_FRAMEGEN_X", times),
+                ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
+            ]);
+        }
         profile
     }
 }
@@ -461,7 +519,9 @@ fn run_game(
         ("VICTORY_MENU_FPS".to_owned(), "30".to_owned()),
     ]);
     let upscaler = settings.upscaler_label();
+    let frame_generation = settings.frame_generation();
     writeln!(log, "超分辨率 = {upscaler}").context("无法写入启动日志。")?;
+    writeln!(log, "帧生成请求 = {}", frame_generation.label()).context("无法写入启动日志。")?;
     writeln!(log, "F1 设置文件 = {}", menu_file.display()).context("无法写入启动日志。")?;
     if let Err(error) = menu_overrides(&menu_file, &mut profile) {
         writeln!(log, "无法读取 F1 设置，使用启动器预设。{error:#}")
@@ -565,6 +625,7 @@ fn run_game(
         let streamline = streamline_dir(
             paths,
             settings.streamline_dir.as_deref(),
+            frame_generation != FrameGeneration::Off,
             session,
             &report_progress,
         )?;
@@ -657,13 +718,19 @@ fn append_log(path: PathBuf) -> Result<File> {
 fn streamline_dir(
     paths: &Paths,
     chosen: Option<&Path>,
+    frame_generation: bool,
     session: &Path,
     report_progress: &impl Fn(LaunchUpdate),
 ) -> Result<PathBuf> {
-    let complete = |dir: &Path| DLSS_DLLS.iter().all(|dll| dir.join(dll).is_file());
+    let complete = |dir: &Path| nvidia_dlls(frame_generation).all(|dll| dir.join(dll).is_file());
     if let Some(dir) = chosen {
         report_progress(LaunchUpdate::UsingInstalledNvidia);
-        check_streamline(dir).context("所选 Streamline 目录的 DLSS 文件不可用。")?;
+        let summary = if frame_generation {
+            "所选 Streamline 目录缺少帧生成所需的 NVIDIA 组件。"
+        } else {
+            "所选 Streamline 目录的 DLSS 文件不可用。"
+        };
+        check_streamline(dir, frame_generation).context(summary)?;
         return Ok(dir.to_owned());
     }
     let target = paths.sdk();
@@ -683,6 +750,7 @@ fn streamline_dir(
     let on_progress = |update| report_progress(LaunchUpdate::NvidiaDownload(update));
     play::fetch(
         &target,
+        !frame_generation,
         Some(play::FetchOutput {
             log: &log,
             on_progress: &on_progress,
@@ -690,13 +758,17 @@ fn streamline_dir(
     )
     .context("无法安装 NVIDIA 组件。")?;
     report_progress(LaunchUpdate::VerifyingNvidia);
-    check_streamline(&bin).context("下载结束后 DLSS 文件仍不可用。")?;
+    check_streamline(&bin, frame_generation).context("下载结束后所需的 NVIDIA 组件仍不可用。")?;
     Ok(bin)
 }
 
-fn check_streamline(dir: &Path) -> Result<()> {
-    let failures: Vec<_> = DLSS_DLLS
-        .iter()
+fn nvidia_dlls(frame_generation: bool) -> impl Iterator<Item = &'static str> {
+    let additional = if frame_generation { FRAME_GENERATION_DLLS } else { &[] };
+    DLSS_DLLS.iter().chain(additional).copied()
+}
+
+fn check_streamline(dir: &Path, frame_generation: bool) -> Result<()> {
+    let failures: Vec<_> = nvidia_dlls(frame_generation)
         .filter_map(|dll| match fs::metadata(dir.join(dll)) {
             Ok(metadata) if metadata.is_file() => None,
             Ok(_) => Some(format!("{dll} 应为文件")),
@@ -843,6 +915,7 @@ mod tests {
         assert_eq!(defaults.cache_dir, Some(paths.root().join(r"nvidia\cache")));
         assert!(!defaults.fidelityfx);
         assert_eq!(defaults.dlss_mode, DlssMode::Quality);
+        assert_eq!(defaults.frame_generation(), FrameGeneration::Off);
 
         let custom = fixture.path().join("隔离 存档");
         fs::create_dir(&custom)?;
@@ -850,6 +923,7 @@ mod tests {
         Settings {
             data_dir: Some(custom.clone()),
             dlss_mode: DlssMode::Performance,
+            frame_generation: FrameGeneration::X2,
             ..Settings::default()
         }
         .save(&paths)?;
@@ -857,6 +931,7 @@ mod tests {
         assert_eq!(config.data_dir.as_deref(), Some(custom.as_path()));
         assert!(!config.fidelityfx);
         assert_eq!(config.dlss_mode, DlssMode::Performance);
+        assert_eq!(config.frame_generation(), FrameGeneration::X2);
         assert_eq!(fs::read(custom.join("save"))?, b"existing save");
         Ok(())
     }
@@ -880,13 +955,57 @@ mod tests {
         let mut settings: Settings = toml::from_str("fidelityfx = true")?;
         assert!(settings.fidelityfx);
         assert_eq!(settings.dlss_mode, DlssMode::Quality);
+        assert_eq!(settings.frame_generation, FrameGeneration::Off);
         settings.dlss_mode = DlssMode::Performance;
+        settings.frame_generation = FrameGeneration::X4;
 
         let profile = settings.launch_profile();
         assert_eq!(profile["VICTORY_DLSS"], "0");
         assert_eq!(profile["VICTORY_DLSS_MODE"], "quality");
         assert_eq!(profile["VICTORY_STREAMLINE_PRESENT"], "0");
         assert_eq!(profile["VICTORY_FSR_PATH"], "1");
+        assert_eq!(profile["VICTORY_FRAMEGEN"], "0");
+        assert!(!profile.contains_key("VICTORY_FRAMEGEN_X"));
+        assert!(!profile.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+        Ok(())
+    }
+
+    #[test]
+    fn frame_generation_passes_the_selected_multiplier_and_keeps_dlss_pacing() -> Result<()> {
+        let defaults = Settings::default().launch_profile();
+        assert_eq!(defaults["VICTORY_FRAMEGEN"], "0");
+        assert!(!defaults.contains_key("VICTORY_FRAMEGEN_X"));
+
+        for (times, expected) in (2..=6).zip(FrameGeneration::OPTIONS.into_iter().skip(1)) {
+            let settings: Settings = toml::from_str(&format!(
+                "dlss_mode = 'performance'\nframe_generation = '{times}x'"
+            ))?;
+            assert_eq!(settings.frame_generation(), expected);
+            let profile = settings.launch_profile();
+            assert_eq!(profile["VICTORY_FRAMEGEN"], "1");
+            assert_eq!(profile["VICTORY_FRAMEGEN_X"], times.to_string());
+            assert_eq!(profile["VICTORY_TEXTURE_ROOM_PERCENT"], "80");
+            assert_eq!(profile["VICTORY_DLSS_MODE"], "performance");
+            assert_eq!(profile["VICTORY_THIN"], "1");
+            assert_eq!(profile["VICTORY_STREAMLINE_PRESENT"], "1");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_dlss_only_sdk_is_accepted_until_frame_generation_is_requested() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let bin = fixture.path();
+        for dll in DLSS_DLLS {
+            fs::write(bin.join(dll), [])?;
+        }
+        check_streamline(bin, false)?;
+        let error = check_streamline(bin, true).unwrap_err().to_string();
+        for dll in FRAME_GENERATION_DLLS {
+            assert!(error.contains(dll));
+            fs::write(bin.join(dll), [])?;
+        }
+        check_streamline(bin, true)?;
         Ok(())
     }
 

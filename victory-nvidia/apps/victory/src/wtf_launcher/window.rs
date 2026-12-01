@@ -50,7 +50,10 @@ use windows::{
 
 use crate::play::{DownloadPhase, DownloadProgress};
 
-use super::{DlssMode, ErrorReport, LaunchUpdate, Paths, Settings, export_logs, now, start_game};
+use super::{
+    DlssMode, ErrorReport, FrameGeneration, LaunchUpdate, Paths, Settings, export_logs, now,
+    start_game,
+};
 
 const TITLE: PCWSTR = w!("WelcomeToFlorida");
 const CLASS: PCWSTR = w!("WelcomeToFlorida.Launcher");
@@ -77,6 +80,7 @@ const SAVE: u16 = 105;
 const RESET: u16 = 106;
 const UPSCALER: u16 = 107;
 const DETAILS: u16 = 108;
+const FRAME_GENERATION: u16 = 109;
 const BROWSE: u16 = 110;
 
 const DIRECTORY_LABELS: [&str; 4] = ["游戏目录", "存档目录", "缓存目录", "Streamline"];
@@ -232,6 +236,10 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                     window.fill_settings(&paths.defaults());
                     Ok(())
                 }
+                UPSCALER if editing && !expanded => {
+                    window.update_frame_generation();
+                    Ok(())
+                }
                 OPEN_LOGS => open_logs(window.handle, &paths.logs()),
                 EXPORT if !export_busy => pick_zip(window.handle, &paths.logs())
                     .context("无法选择日志 ZIP 的保存位置。")
@@ -317,6 +325,7 @@ struct Window {
     details: HWND,
     progress: LaunchProgress,
     upscaler: HWND,
+    frame_generation: HWND,
     fields: [HWND; 4],
     settings_controls: Vec<HWND>,
     dpi: u32,
@@ -496,30 +505,38 @@ impl Window {
                     0,
                 )?);
             }
+            let combo = |id, bounds, options: &[&str]| -> Result<HWND> {
+                let control = make(
+                    w!("COMBOBOX"),
+                    "",
+                    id,
+                    bounds,
+                    WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+                    WINDOW_EX_STYLE(0),
+                )?;
+                for &option in options {
+                    let text = HSTRING::from(option);
+                    let result = SendMessageW(
+                        control,
+                        CB_ADDSTRING,
+                        None,
+                        Some(LPARAM(text.as_ptr() as isize)),
+                    );
+                    ensure!(result.0 >= 0, "无法添加选项 {option}（CB_ADDSTRING 返回 {}）。", result.0);
+                }
+                Ok(control)
+            };
             settings_controls.push(label("超分辨率", 0, [26, 432, 111, 23], false)?);
-            let upscaler = make(
-                w!("COMBOBOX"),
-                "",
-                UPSCALER,
-                [139, 426, 398, 125],
-                WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32,
-                WINDOW_EX_STYLE(0),
-            )?;
-            for (text, _) in UPSCALER_CHOICES {
-                let text = HSTRING::from(text);
-                let result = SendMessageW(
-                    upscaler,
-                    CB_ADDSTRING,
-                    None,
-                    Some(LPARAM(text.as_ptr() as isize)),
-                );
-                ensure!(
-                    result.0 >= 0,
-                    "无法添加超分辨率选项 {text}（CB_ADDSTRING 返回 {}）。",
-                    result.0
-                );
-            }
+            let upscaler = combo(UPSCALER, [139, 426, 216, 125], &UPSCALER_CHOICES.map(|(label, _)| label))?;
             settings_controls.push(upscaler);
+            settings_controls.push(label("帧生成", 0, [372, 432, 71, 23], false)?);
+            let frame_generation_labels = FrameGeneration::OPTIONS.map(FrameGeneration::label);
+            let frame_generation = combo(
+                FRAME_GENERATION,
+                [445, 426, 169, 192],
+                &frame_generation_labels.each_ref().map(String::as_str),
+            )?;
+            settings_controls.push(frame_generation);
             settings_controls.push(button("恢复默认", RESET, [384, 465, 107, 30], false, 0)?);
             settings_controls.push(button("保存配置", SAVE, [501, 465, 113, 30], false, 0)?);
             Ok(Self {
@@ -533,6 +550,7 @@ impl Window {
                 details,
                 progress,
                 upscaler,
+                frame_generation,
                 fields,
                 settings_controls,
                 dpi,
@@ -550,9 +568,10 @@ impl Window {
 
     fn set_profile(&self, settings: &Settings) {
         let upscaler = settings.upscaler_label();
+        let frame_generation = settings.frame_generation().label();
         set_text(
             self.profile,
-            &format!("Series S  ·  1080p 输出  ·  {upscaler}  ·  帧生成关闭"),
+            &format!("Series S  ·  1080p 输出  ·  {upscaler}  ·  帧生成{frame_generation}"),
         );
     }
 
@@ -704,10 +723,34 @@ impl Window {
             .iter()
             .position(|&(_, mode)| mode == dlss_mode)
             .unwrap_or_default();
+        let frame_generation = FrameGeneration::OPTIONS
+            .iter()
+            .position(|&mode| mode == settings.frame_generation())
+            .unwrap_or_default();
         // SAFETY: the combo box belongs to this thread and takes an integer index.
         unsafe {
             SendMessageW(self.upscaler, CB_SETCURSEL, Some(WPARAM(selection)), None);
+            SendMessageW(self.frame_generation, CB_SETCURSEL, Some(WPARAM(frame_generation)), None);
         }
+        self.update_frame_generation();
+    }
+
+    fn selected_dlss_mode(&self) -> Result<Option<DlssMode>> {
+        // SAFETY: the combo box belongs to this thread and returns an integer index.
+        let selection = unsafe { SendMessageW(self.upscaler, CB_GETCURSEL, None, None) }.0;
+        UPSCALER_CHOICES
+            .get(selection as usize)
+            .map(|&(_, mode)| mode)
+            .with_context(|| format!("请选择超分辨率模式。\n当前选项索引 {selection}"))
+    }
+
+    fn update_frame_generation(&self) {
+        let enabled = self.selected_dlss_mode().is_ok_and(|mode| mode.is_some());
+        if !enabled {
+            // SAFETY: the combo box belongs to this thread and item zero is Off.
+            unsafe { SendMessageW(self.frame_generation, CB_SETCURSEL, Some(WPARAM(0)), None) };
+        }
+        self.enable(self.frame_generation, enabled);
     }
 
     fn read_settings(&self, paths: &Paths) -> Result<Settings> {
@@ -727,11 +770,15 @@ impl Window {
             Ok((Some(&path) != default).then_some(path))
         };
         let defaults = paths.defaults();
+        let dlss_mode = self.selected_dlss_mode()?;
         // SAFETY: the combo box belongs to this thread and returns an integer index.
-        let selection = unsafe { SendMessageW(self.upscaler, CB_GETCURSEL, None, None) }.0;
-        let &(_, dlss_mode) = UPSCALER_CHOICES
-            .get(selection as usize)
-            .with_context(|| format!("请选择超分辨率模式。\n当前选项索引 {selection}"))?;
+        let selected = unsafe { SendMessageW(self.frame_generation, CB_GETCURSEL, None, None) }.0;
+        let frame_generation = if dlss_mode.is_some() {
+            *FrameGeneration::OPTIONS.get(selected as usize)
+                .with_context(|| format!("请选择帧生成倍率。\n当前选项索引 {selected}"))?
+        } else {
+            FrameGeneration::Off
+        };
         Ok(Settings {
             game_dir: read(0, defaults.game_dir.as_ref())?,
             data_dir: read(1, defaults.data_dir.as_ref())?,
@@ -739,6 +786,7 @@ impl Window {
             streamline_dir: read(3, None)?,
             fidelityfx: dlss_mode.is_none(),
             dlss_mode: dlss_mode.unwrap_or_default(),
+            frame_generation,
         })
     }
 }
@@ -965,7 +1013,8 @@ unsafe extern "system" fn window_proc(
     // SAFETY: this procedure only forwards notifications and receives Win32's own window handles.
     unsafe {
         match message {
-            WM_COMMAND if (wparam.0 >> 16) as u16 == 0 => {
+            WM_COMMAND if (wparam.0 >> 16) == 0
+                || (wparam.0 as u16 == UPSCALER && (wparam.0 >> 16) as u32 == CBN_SELCHANGE) => {
                 let _ = PostMessageW(Some(hwnd), ACTION, wparam, lparam);
                 LRESULT(0)
             }
