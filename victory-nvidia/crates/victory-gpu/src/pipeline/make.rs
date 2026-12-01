@@ -44,7 +44,7 @@ pub(crate) struct Pending {
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
-    /// Confirmed first-scene / bake producer prepared early even on a cold cache.
+    /// An opening-scene producer or material prepared ahead of ordinary early work.
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
@@ -126,10 +126,10 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
-/// Confirmed first-scene producers. Prepare these at creation even on a cold
-/// launch so cutscene lighting, tiling, and bakes never miss their first frame.
-/// The head blend-shape map dispatch can run only once, so its pipeline
-/// goes in the early queue with the screen-pass wait budget.
+/// Prepare these first-scene producers at creation with the screen-pass wait
+/// budget. The head blend-shape dispatch can run only once. The irradiance
+/// cache is first needed by ExecuteIndirect, where compiling it can stall a
+/// list worker (VIctory-NVIDIA #4501).
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
         matches!(
@@ -141,11 +141,32 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
                 | HEAD_BLEND_SHAPE_MAP
+                | PROLOGUE_IRRADIANCE_CACHE
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
 
 const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
+const PROLOGUE_IRRADIANCE_CACHE: &str = "a53a7977fe762268";
+
+/// The deferred character variants observed writing base color in the opening.
+fn opening_material(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| {
+        s.stage == "pixel"
+            && matches!(
+                s.hash.as_str(),
+                "06d8cea6aafd5613"
+                    | "398971d1222d8f95"
+                    | "46395a33fdf2a3fa"
+                    | "4ddf5f913a33104a"
+                    | "6695d7f5e3f6d351"
+                    | "818a9a0ec6a53abb"
+                    | "9106dcae9c22bb51"
+                    | "94d281151ca58b4f"
+                    | "a402e650d0acbc92"
+            )
+    })
+}
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
@@ -155,16 +176,30 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+        static OPENING_MATERIAL_PRIORITY: OnceLock<bool> = OnceLock::new();
+        let prioritize = *OPENING_MATERIAL_PRIORITY.get_or_init(|| {
+            std::env::var_os("VICTORY_OPENING_MATERIAL_PRIORITY").is_some_and(|v| v == "1")
+        });
+        Self::new_with_opening_priority(shaders, graphics, prioritize)
+    }
+
+    fn new_with_opening_priority(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        prioritize: bool,
+    ) -> Pending {
         let mut key = blake3::Hasher::new();
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        let scene_input = scene_input(&shaders);
+        let screen_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
-            || scene_input;
+            || screen_input;
+        // Material draws keep the ordinary wait budget even when queued early.
+        let scene_input = screen_input || (prioritize && opening_material(&shaders));
         let left_out = left_out(&shaders);
         Pending {
             screen,
@@ -672,10 +707,10 @@ mod tests {
     }
 
     #[test]
-    fn head_blend_shape_pipeline_is_prepared_at_creation() {
-        let shader = |hash: &str| {
+    fn opening_pipeline_priority_keeps_distinct_wait_budgets() {
+        let shader = |stage: &'static str, hash: &str| {
             Arc::new(Shader {
-                stage: "compute",
+                stage,
                 hash: hash.to_owned(),
                 container: Vec::new(),
                 #[cfg(windows)]
@@ -684,9 +719,22 @@ mod tests {
                 translated: OnceLock::new(),
             })
         };
-        let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
-        assert!(head.scene_input && head.screen);
-        let other = Pending::new(vec![shader("0123456789abcdef")], None);
+        for hash in [HEAD_BLEND_SHAPE_MAP, PROLOGUE_IRRADIANCE_CACHE] {
+            let pending =
+                Pending::new_with_opening_priority(vec![shader("compute", hash)], None, false);
+            assert!(pending.scene_input && pending.screen, "{hash}");
+        }
+        let material = shader("pixel", "398971d1222d8f95");
+        let default = Pending::new_with_opening_priority(vec![material.clone()], None, false);
+        let priority = Pending::new_with_opening_priority(vec![material], None, true);
+        assert!(!default.scene_input && !default.screen);
+        assert!(priority.scene_input && !priority.screen);
+        assert_eq!(default.key(), priority.key());
+        let other = Pending::new_with_opening_priority(
+            vec![shader("pixel", "0123456789abcdef")],
+            None,
+            true,
+        );
         assert!(!other.scene_input && !other.screen);
     }
 

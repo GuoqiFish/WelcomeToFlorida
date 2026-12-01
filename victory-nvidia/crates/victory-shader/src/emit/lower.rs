@@ -6,6 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
@@ -24,6 +25,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+mod trips;
 
 type Why = &'static str;
 
@@ -68,6 +70,8 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    #[cfg(test)]
+    pub loop_caps: Vec<u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -271,6 +275,7 @@ struct Lower<'a> {
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     color_lut_sites: &'a [usize],
+    sdr_tone_curve: bool,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -306,6 +311,10 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    /// Values read by phis or scalar and vector instructions.
+    numeric_reads: OnceCell<HashSet<Value>>,
+    /// Instructions reading each value, in program order.
+    readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -413,6 +422,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Iteration counts proven from the loop's own instructions.
+    constant_trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
@@ -423,7 +434,6 @@ struct Lower<'a> {
 /// zeros) can make that four billion iterations, which hangs the host GPU
 /// until the driver resets it. A lane that reaches the limit leaves the
 /// program as killed (a pixel discards).
-// shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
@@ -1897,6 +1907,7 @@ impl<'a> Lower<'a> {
             x,
             bad,
             color_lut_sites,
+            sdr_tone_curve: !color_lut_sites.is_empty() && super::sdr_tone_curve(),
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -1929,6 +1940,8 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
+            numeric_reads: OnceCell::new(),
+            readers: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -2016,6 +2029,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            constant_trips: HashMap::new(),
             abort: None,
         }
     }
@@ -2660,6 +2674,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_constant_trips(&order);
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -2716,6 +2731,12 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        #[cfg(test)]
+        let loop_caps = order
+            .iter()
+            .filter(|&&header| self.counters.contains_key(&header))
+            .map(|&header| self.loop_cap(header))
+            .collect();
         self.fill_phis()?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -2736,6 +2757,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            loop_caps,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3185,13 +3208,20 @@ impl<'a> Lower<'a> {
     /// Whether some instruction reads `v` as a number (or may, through a
     /// join), rather than in a descriptor operand.
     fn read_as_number(&self, v: Value) -> bool {
-        self.x.p.blocks.iter().any(|b| {
-            b.phis.iter().any(|p| p.args.contains(&v))
-                || b.insts.iter().any(|i| {
-                    matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
-                        && i.reads.iter().any(|r| r.1 == v)
-                })
-        })
+        self.numeric_reads
+            .get_or_init(|| {
+                let mut values = HashSet::new();
+                for block in &self.x.p.blocks {
+                    values.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
+                    for inst in &block.insts {
+                        if matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_)) {
+                            values.extend(inst.reads.iter().map(|read| read.1));
+                        }
+                    }
+                }
+                values
+            })
+            .contains(&v)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -3200,10 +3230,19 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
+        let readers = self.readers.get_or_init(|| {
+            let mut readers: HashMap<Value, Vec<&Inst>> = HashMap::new();
+            for inst in self.x.p.blocks.iter().flat_map(|block| &block.insts) {
+                for &(_, value) in &inst.reads {
+                    let instructions = readers.entry(value).or_default();
+                    if !instructions.last().is_some_and(|&last| std::ptr::eq(last, inst)) {
+                        instructions.push(inst);
+                    }
+                }
             }
+            readers
+        });
+        readers.get(&v).into_iter().flatten().any(|i| {
             let name = i.name();
             let moves = matches!(
                 name,
@@ -5371,6 +5410,55 @@ impl<'a> Lower<'a> {
             117,
             &[x, lane],
         )
+    }
+
+    /// Find the same bit-field word in all four channels, as in a packed
+    /// R9G9B9E5 color written through the TAA resolve's R32_UINT view.
+    /// Adapted from VIctory-NVIDIA #4003.
+    fn packed_image_word(&self, store: &Inst, reg: u8) -> Option<Value> {
+        let writer = |value: Value| {
+            let block = *self.def_block.get(&value)?;
+            self.x.p.blocks[block]
+                .insts
+                .iter()
+                .find(|inst| inst.writes.iter().any(|&(_, written)| written == value))
+        };
+        let source = |reg| {
+            let mut value = store.read(Reg::V(reg))?;
+            for _ in 0..8 {
+                let inst = writer(value)?;
+                let Fields::Valu(fields) = &inst.fields else {
+                    return None;
+                };
+                match (inst.name(), fields.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. }))
+                        if fields.dpp.is_none()
+                            && fields.sdwa.is_none()
+                            && fields.abs == 0
+                            && fields.neg == 0
+                            && fields.opsel == 0
+                            && !fields.clamp
+                            && fields.omod == 0 =>
+                    {
+                        value = inst.read(Reg::V(reg))?;
+                    }
+                    _ => break,
+                }
+            }
+            Some(value)
+        };
+        let first = source(reg)?;
+        for channel in 1..4 {
+            if source(reg.checked_add(channel)?)? != first {
+                return None;
+            }
+        }
+        matches!(
+            writer(first)?.name(),
+            "v_or_b32" | "v_or3_b32" | "v_lshl_or_b32" | "v_and_or_b32"
+                | "v_bfi_b32" | "v_perm_b32" | "v_alignbit_b32"
+        )
+        .then_some(first)
     }
 
     /// The float value of a register value.
@@ -11428,8 +11516,7 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
+            // Full stores usually write four floating-point channels.
             // One channel goes into a view the program also counts in.
             let counter = *dmask == 1 && self.is_counter(src);
             if *dmask != 0xF && !counter {
@@ -11443,7 +11530,9 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
-            if counter {
+            // The packed form must preserve every bit. A float store can
+            // change a packed word whose bits spell a NaN.
+            let integer = if counter {
                 let v = inst.read(Reg::V(reg)).ok_or("image store data")?;
                 let x = self.i32_of(v)?;
                 // A 16-bit integer, extended by the view's sign: the same
@@ -11451,13 +11540,19 @@ impl<'a> Lower<'a> {
                 if *d16 && !self.s.m.int_k(x).is_some_and(|(_, k)| k < 0x8000) {
                     return Err("a 16-bit image store of one channel");
                 }
-                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x105))?;
+                Some((vec![x; 4], 0x105))
+            } else if !*d16 && self.packed_image_word(inst, reg).is_some() {
+                Some((self.vgprs(inst, data, 4)?, 0x405))
+            } else {
+                None
+            };
+            if let Some((values, component)) = integer {
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, component))?;
                 let at = self.begin_guarded(guard);
-                // All four channels are written (the validator wants them
-                // all): the view has the first alone.
+                // The validator requires all four channels of a texture store.
                 let mut args = vec![h];
                 args.extend(cs);
-                args.extend([x; 4]);
+                args.extend(values);
                 args.push(self.s.m.i8(0xF));
                 let void = self.s.t.void;
                 self.s.op(
@@ -11631,6 +11726,13 @@ impl<'a> Lower<'a> {
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
+            }
+            if self.sdr_tone_curve
+                && kind == 4
+                && name == "image_sample_lz"
+                && self.color_lut_sites.last() == Some(&inst.machine.offset)
+            {
+                self.adjust_tone_lut(&mut cs[..3]);
             }
             if kind == 5 {
                 let dir = self.cube_direction(cs[0], cs[1], cs[2]);
@@ -12695,6 +12797,51 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Shift the final grading LUT's coordinates together. The shadow term
+    /// fades at both ends of its range and the highlight term rolls off above
+    /// the shoulder. This uses the existing sample.
+    fn adjust_tone_lut(&mut self, rgb: &mut [V]) {
+        let block = self.cur;
+        let rg = self.binary(35, rgb[0], rgb[1]);
+        let peak = self.binary(35, rg, rgb[2]);
+        let low = self.s.m.f32((-0.04f32).to_bits());
+        let midtone = self.s.m.f32(0.38f32.to_bits());
+        let shoulder = self.s.m.f32(0.76f32.to_bits());
+        let zero = self.s.m.f32(0);
+        let shadow_gain = self.s.m.f32(1.2f32.to_bits());
+        let highlight_gain = self.s.m.f32((-0.68f32).to_bits());
+        let above_black = self.s.m.bin(block, Bin::Add, peak, low);
+        let below_midtone = self.s.m.bin(block, Bin::Sub, midtone, peak);
+        let above_black = self.binary(35, above_black, zero);
+        let below_midtone = self.binary(35, below_midtone, zero);
+        let weight = self.s.m.bin(block, Bin::Mul, above_black, below_midtone);
+        let shadow = self.s.m.bin(block, Bin::Mul, weight, shadow_gain);
+        let excess = self.s.m.bin(block, Bin::Sub, peak, shoulder);
+        let excess = self.binary(35, excess, zero);
+        let delta = self.fmad(excess, highlight_gain, shadow);
+        for channel in rgb {
+            *channel = self.s.m.bin(block, Bin::Add, *channel, delta);
+        }
+    }
+
+    /// Lift dark SDR output while keeping RGB ratios. The squared falloff
+    /// reaches unit gain smoothly at the knee and preserves exact black.
+    fn sdr_shadow_scale(&mut self, rgb: [Value; 3]) -> Result<V, Why> {
+        let [r, g, b] = rgb.map(|value| match self.floats.get(&value) {
+            Some(&float) => Ok(float),
+            None => self.i32_of(value).map(|bits| self.as_float(bits)),
+        });
+        let rg = self.binary(35, r?, g?);
+        let peak = self.binary(35, rg, b?);
+        let knee = self.s.m.f32((-1.0f32 / 0.54).to_bits());
+        let one = self.s.m.f32(1.0f32.to_bits());
+        let gain = self.s.m.f32(0.9f32.to_bits());
+        let below = self.fmad(peak, knee, one);
+        let below = self.unary(7, below);
+        let weight = self.s.m.bin(self.cur, Bin::Mul, below, below);
+        Ok(self.fmad(gain, weight, one))
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -12880,6 +13027,14 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let shadow_scale = if self.sdr_tone_curve
+            && e.target == Target::Color(0)
+            && let [Some(r), Some(g), Some(b), _] = e.values
+        {
+            Some(self.sdr_shadow_scale([r, g, b])?)
+        } else {
+            None
+        };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -12903,6 +13058,10 @@ impl<'a> Lower<'a> {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
+                    };
+                    let f = match shadow_scale {
+                        Some(scale) if col < 3 => self.s.m.bin(self.cur, Bin::Mul, f, scale),
+                        _ => f,
                     };
                     (".f32", f)
                 }
@@ -13121,24 +13280,7 @@ impl<'a> Lower<'a> {
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight, 2026-11-24, run 12).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.s.m.i32(self.loop_cap(to));
         self.counters
             .get_mut(&to)
             .expect("header")
@@ -13147,6 +13289,45 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    fn loop_cap(&self, header: usize) -> u32 {
+        // Keep the stage limit for data-dependent exits, which can fail to
+        // converge when a guest resource is missing. Fixed loops such as
+        // environment BRDF integration need every sample.
+        let proven = self.constant_trips.get(&header).copied().unwrap_or(0);
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => proven.max(1 << 7),
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => proven.max(1 << 8),
+            LOOP_LIMIT => proven.max(1 << 12),
+            named => named,
+        }
+    }
+
+    fn find_constant_trips(&mut self, order: &[usize]) {
+        if self.counters.is_empty() || super::loop_limit() != LOOP_LIMIT {
+            return;
+        }
+        let program = self.x.p;
+        let defs = trips::defs(program);
+        for &header in order.iter().filter(|&&header| self.counters.contains_key(&header)) {
+            let (back, entries): (Vec<_>, Vec<_>) = program.blocks[header]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&b| self.block[b].is_some())
+                .partition(|&b| self.rpo[header] <= self.rpo[b]);
+            if let [latch] = back[..]
+                && matches!(
+                    self.x.st.exits[latch],
+                    LaneExit::Branch { taken, not_taken, .. }
+                        if taken == header || not_taken == header
+                )
+                && let Some(count) = trips::constant_trip(program, &defs, header, latch, &entries)
+            {
+                self.constant_trips.insert(header, count);
+            }
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -13568,6 +13749,158 @@ mod tests {
             user_data,
             slot,
         }
+    }
+
+    /// Lowers a pixel program of `words` (wave32, no inputs or outputs).
+    fn lower_pixel(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    }
+
+    /// `s_mov_b32 s2, 0`, then a loop adding 1 to s2 `adds` times an iteration
+    /// and leaving once `s_cmpk_eq_i32 s2, bound` (PS_IntegrateEnvBRDF
+    /// a467d848ace5810d's shape: four adds, 0x400).
+    fn counted_loop(adds: usize, bound: u16) -> Vec<u32> {
+        let mut w = vec![0xBE82_0380]; // s_mov_b32 s2, 0
+        w.extend(std::iter::repeat_n(0x8102_8102, adds)); // s_add_i32 s2, s2, 1
+        w.push(0xB182_0000 | u32::from(bound)); // s_cmpk_eq_i32 s2, bound
+        let back = -(adds as i16 + 2); // s_cbranch_scc0 to the first add
+        w.extend([0xBF84_0000 | u32::from(back as u16), S_ENDPGM]);
+        w
+    }
+
+    /// A pixel loop whose count the program fixes runs it in full, above the
+    /// pixel cap of 128: the 256 and 512 of PS_IntegrateEnvBRDF.
+    #[test]
+    fn a_loop_of_constant_trip_count_runs_every_iteration() {
+        for (adds, bound, trips) in [(4, 0x400, 256), (2, 0x400, 512), (1, 0x100, 256), (1, 0x40, 128)] {
+            let l = lower_pixel(&counted_loop(adds, bound)).unwrap();
+            assert_eq!(l.loop_caps, [trips], "{adds} adds to {bound:#x}");
+        }
+        // Below the cap the cap stays.
+        assert_eq!(lower_pixel(&counted_loop(1, 10)).unwrap().loop_caps, [128]);
+        // Up to the ceiling (2^16) the loop's own count.
+        assert_eq!(lower_pixel(&counted_loop(1, 0x7FFF)).unwrap().loop_caps, [0x7FFF]);
+        // Never meeting the bound (2 at a time to an odd 0x401), or past the ceiling: the cap.
+        assert_eq!(lower_pixel(&counted_loop(2, 0x401)).unwrap().loop_caps, [128]);
+        let past = [
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            0xBF06_FF02, // s_cmp_eq_u32 s2, 0x10001
+            0x0001_0001,
+            0xBF84_FFFC, // s_cbranch_scc0 to the add
+            S_ENDPGM,
+        ];
+        assert_eq!(lower_pixel(&past).unwrap().loop_caps, [128]);
+        let mut at = past;
+        at[3] = 0x0001_0000; // 2^16 exactly
+        assert_eq!(lower_pixel(&at).unwrap().loop_caps, [1 << 16]);
+    }
+
+    /// A loop whose bound is data keeps the cap: read from a buffer, or from user data.
+    #[test]
+    fn a_loop_bounded_by_data_keeps_the_cap() {
+        let from = |head: &[u32], cmp: u32| {
+            let mut w = head.to_vec();
+            w.extend([
+                0xBE82_0380, // s_mov_b32 s2, 0
+                0x8102_8102, // s_add_i32 s2, s2, 1
+                cmp,
+                0xBF84_FFFD, // s_cbranch_scc0 to the add
+                S_ENDPGM,
+            ]);
+            w
+        };
+        // s_load_dword s3, s[0:1], 0; s_cmp_eq_u32 s2, s3
+        let loaded = from(&[0xF400_00C0, 0xFA00_0000, 0xBF8C_C07F], 0xBF06_0302);
+        let p = ir::build(&loaded.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), false, 8)
+            .unwrap();
+        let defs = super::trips::defs(&p);
+        let header = p.blocks.iter().position(|b| b.preds.len() == 2).expect("a loop");
+        let latch = p.blocks[header].preds.iter().copied().find(|&q| q >= header).unwrap();
+        let entries: Vec<usize> = p.blocks[header].preds.iter().copied().filter(|&q| q != latch).collect();
+        assert_eq!(super::trips::constant_trip(&p, &defs, header, latch, &entries), None);
+        // A root constant (s0) as the bound, in compute: the compute cap.
+        let constants = || vec![root(RootType::Constants, 0, 0)];
+        let rooted = lower_with(&from(&[], 0xBF06_0002), constants(), vec![]).unwrap(); // s_cmp_eq_u32 s2, s0
+        assert_eq!(rooted.loop_caps, [4096]);
+        // The same loop to a constant in an SGPR (s_movk_i32 s3, 0x2000) runs it.
+        let moved = lower_with(&from(&[0xB003_2000], 0xBF06_0302), constants(), vec![]).unwrap();
+        assert_eq!(moved.loop_caps, [0x2000]);
+        let moved = lower_pixel(&from(&[0xB003_0100], 0xBF06_0302)).unwrap();
+        assert_eq!(moved.loop_caps, [256]);
+    }
+
+    /// Other counter shapes: counting down, a constant first operand, a signed compare; a counter
+    /// set again in the body keeps the cap.
+    #[test]
+    fn constant_trips_count_down_swap_and_compare_signed() {
+        let caps = |w: &[u32]| lower_pixel(w).unwrap().loop_caps;
+        let down = [
+            0xBE82_03FF, // s_mov_b32 s2, 0x400
+            0x0000_0400,
+            0x8182_8402, // s_sub_i32 s2, s2, 4
+            0xB202_0000, // s_cmpk_lg_i32 s2, 0
+            0xBF85_FFFD, // s_cbranch_scc1 to the subtract
+            S_ENDPGM,
+        ];
+        assert_eq!(caps(&down), [256]);
+        let swapped = [
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            0xBF08_02FF, // s_cmp_gt_u32 0x100, s2
+            0x0000_0100,
+            0xBF85_FFFC, // s_cbranch_scc1 to the add
+            S_ENDPGM,
+        ];
+        assert_eq!(caps(&swapped), [256]);
+        let signed = |cmp: u32| {
+            [
+                0xB002_FE00, // s_movk_i32 s2, -512
+                0x8102_8202, // s_add_i32 s2, s2, 2
+                cmp,
+                0xBF85_FFFD, // s_cbranch_scc1 to the add
+                S_ENDPGM,
+            ]
+        };
+        assert_eq!(caps(&signed(0xBF04_8002)), [256]); // s_cmp_lt_i32 s2, 0: 256 iterations
+        assert_eq!(caps(&signed(0xBF0A_8002)), [128]); // s_cmp_lt_u32 s2, 0: one iteration
+        let reset = [
+            0xBE82_0380, // s_mov_b32 s2, 0
+            0xBE82_0380, // s_mov_b32 s2, 0 (in the body)
+            0x8102_8102, // s_add_i32 s2, s2, 1
+            0xB182_0100, // s_cmpk_eq_i32 s2, 0x100
+            0xBF84_FFFC, // s_cbranch_scc0 to the body's s_mov
+            S_ENDPGM,
+        ];
+        assert_eq!(caps(&reset), [128]);
     }
 
     /// Lowers a one-thread compute program that copies four root constants

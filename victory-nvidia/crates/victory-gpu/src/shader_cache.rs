@@ -95,6 +95,9 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        if victory_shader::emit::sdr_tone_curve() {
+            bytes.extend_from_slice(b"VICTORY_SDR_TONE_CURVE=1\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

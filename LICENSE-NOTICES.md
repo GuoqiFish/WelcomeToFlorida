@@ -15,6 +15,8 @@ WelcomeToFlorida 自有的兼容性探针、构建和测试脚本、项目文档
 - victory-nvidia/ 适用 GPL-3.0-or-later，见 victory-nvidia/LICENSE。
   victory-nvidia/crates/victory-formats/src/bcpack-tables.bin 的权利状态按
   victory-nvidia/docs/asset-policy.md 中的例外说明处理，该文件未获得该许可授权。
+  静态采样器排序模块改编自 readmet3xt-lab/foxhound 的 297f58a，适用 GPL-3.0-or-later。
+  纹理上传优先策略参考 trustno1-coder/VIctory-NVIDIA 的 #4756，适用 GPL-3.0-or-later。
 - NVIDIA Streamline 和 DLSS 运行时由使用者从 NVIDIA 获取，适用随附的 NVIDIA 许可条款。
   启动时从用户指定的本地目录加载。
 - 根目录 Play-3D.cmd 改编自 cool_fox/Play-VIctory.cmd，适用 GPL-3.0-or-later，

@@ -42,7 +42,7 @@ fn host_gpu_failed(what: &str) -> ! {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        victory_gpu::shader_cache::precompile(container)
+        victory_gpu::pipeline::precompile_shader(container)
     }
     #[cfg(not(windows))]
     {
@@ -56,7 +56,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        victory_gpu::shader_cache::precompile(container).map(|was_there| !was_there)
+        victory_gpu::pipeline::precompile_shader(container).map(|was_there| !was_there)
     }
     #[cfg(not(windows))]
     {

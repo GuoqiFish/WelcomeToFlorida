@@ -57,6 +57,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
+use crate::object::This;
 
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,6 +185,16 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// A minimum diffuse indirect light estimate for bounce-lit shadows.
+/// Adapted from DoubleGhosty/cool_fox 98c3333 (VIctory-NVIDIA PR #3073).
+fn floor() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| match parse(&std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default()) {
+        Set::Estimate(level) => level,
+        _ => 0.0,
+    })
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -237,7 +248,8 @@ fn radiance_adaptation() -> (f32, f32) {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+// The Radiance and Air programs leave the depth table unbound.
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -252,7 +264,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    float jump;
+    float jump; float fill;
 };
 Texture2D<float> depth : register(t0);
 #endif
@@ -530,6 +542,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    if (fill > 0.0) {
+        found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
+    }
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -667,12 +682,18 @@ fn bound_asked() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SPECULAR_BOUND").is_some_and(|value| value == "1"))
 }
 
+pub(crate) struct DepthView {
+    pub(crate) handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) resource: This,
+    pub(crate) flags: D3D12_RESOURCE_FLAGS,
+}
+
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The scene's depth, for [`Role::Resolve`].
-    pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// The scene's depth, for [`Role::Resolve`] and [`Role::Miss`].
+    pub(crate) depth: Option<DepthView>,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -832,19 +853,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    let fill = if role == Role::Resolve && constant == 0.0 { floor() } else { 0.0 };
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 5 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+            tracing::info!(?role, size = ?views.size, level, constant, fill, "a stand-in for the indirect light");
         }
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 13];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -858,15 +880,26 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[13] = fill.to_bits();
+    // The title can leave this texture in DEPTH_READ. Compute sampling
+    // also needs NON_PIXEL_SHADER_RESOURCE.
+    if let Some(depth) = &views.depth {
+        let mut state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        if depth.flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+            state |= D3D12_RESOURCE_STATE_DEPTH_READ;
+        }
+        crate::list::ensure_state(list, depth.resource, state.0 as u32);
+    }
     let l = &list.list;
-    // SAFETY: an open list with the heap of the views set; the title's
-    // program has just used both views, so their textures are in the states
-    // these views need; buffers the list keeps.
+    // SAFETY: an open list with the heap of the views set, a UAV just used by
+    // the title, the depth transitioned above if present, and retained buffers.
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
+        if let Some(depth) = &views.depth {
+            l.SetComputeRootDescriptorTable(1, depth.handle);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());

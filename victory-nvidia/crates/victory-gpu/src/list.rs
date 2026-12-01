@@ -1079,6 +1079,9 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        if dst.kind == 0 {
+            crate::resource::prepare_compressed_copy_destination(dst.resource);
+        }
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1122,6 +1125,8 @@ extern "system" fn copy_texture_region(
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
+        #[cfg(feature = "diagnostics")]
+        let mut source_texture = None;
         if src.kind == FOOTPRINT {
             let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
                 return;
@@ -1155,6 +1160,10 @@ extern "system" fn copy_texture_region(
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
             };
+            #[cfg(feature = "diagnostics")]
+            {
+                source_texture = Some(texture);
+            }
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
@@ -1186,28 +1195,7 @@ extern "system" fn copy_texture_region(
         // bake writes 256x256 at most, was drawn over a character's face
         // with other textures' bytes wherever nothing was baked, runs n01 and
         // textures-1.)
-        static OVER: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let over = *OVER.get_or_init(|| match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
-            Ok("0") => 0,
-            Ok("title") => 1,
-            _ => 2,
-        });
-        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
-            // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
-                if let Some(host) = crate::host::host() {
-                    ensure_state(list, dst.resource, COPY_DEST);
-                    let _ = list.first_use(dst.resource as usize);
-                    crate::texture::zeros(list, host, to);
-                }
-            } else {
-                crate::texture::upload(list, dst.resource, to);
-            }
-            // (Done before the title's copy writes over it.)
-            if list.used(dst.resource as usize) {
-                ensure_state(list, dst.resource, COPY_SOURCE);
-            }
-        }
+        initialize_copy_destination(list, dst.resource, to);
         // A destination made level by level gets the level's memory ahead
         // of this list (`crate::tiles`): the title's bake copies each level
         // of its result into a block-compressed texture of that kind, and
@@ -1227,8 +1215,13 @@ extern "system" fn copy_texture_region(
             let text = || {
                 // SAFETY: a live texture; the box is the title's or null.
                 let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+                let source = source_texture.map(|texture| {
+                    // SAFETY: a live texture held by the list.
+                    let desc = unsafe { texture.GetDesc() };
+                    format!("{}x{} f{} subresource {}", desc.Width, desc.Height, desc.Format.0, src.footprint.offset as u32)
+                });
                 format!(
-                    "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
+                    "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?} source {source:?} destination subresource {:?}",
                     dst.resource,
                     d.Width,
                     d.Height,
@@ -1236,7 +1229,8 @@ extern "system" fn copy_texture_region(
                     dst.kind,
                     src.resource,
                     src.kind,
-                    (src.kind == FOOTPRINT).then_some(src.footprint)
+                    (src.kind == FOOTPRINT).then_some(src.footprint),
+                    (dst.kind == 0).then_some(dst.footprint.offset as u32),
                 )
             };
             match read {
@@ -1259,9 +1253,117 @@ extern "system" fn copy_texture_region(
             )
         };
         list.note_texture_write(dst.resource, to);
+        let complete_upload = src.kind == FOOTPRINT && (x, y, z) == (0, 0, 0) && source_box.is_null();
+        if dst.kind == 0 && (src.kind == 0 || complete_upload) {
+            copy_compressed_bake_views(list, dst, to, (src.kind == FOOTPRINT).then_some(from));
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+#[cfg(windows)]
+fn initialize_copy_destination(
+    list: &crate::host::HostList,
+    resource: This,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    static OVER: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let over = *OVER.get_or_init(|| match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
+        Ok("0") => 0,
+        Ok("title") => 1,
+        _ => 2,
+    });
+    let tag = resource as usize;
+    if over != 0 && crate::texture::title_written(texture) && !crate::texture::host_wrote(tag) {
+        if over == 2 && !list.used(tag) && !crate::texture::is_staged(resource) {
+            if let Some(host) = crate::host::host() {
+                ensure_state(list, resource, COPY_DEST);
+                let _ = list.first_use(tag);
+                crate::texture::zeros(list, host, texture);
+            }
+        } else {
+            crate::texture::upload(list, resource, texture);
+        }
+        if list.used(tag) {
+            ensure_state(list, resource, COPY_SOURCE);
+        }
+    }
+}
+
+/// Preserve the bytes of a complete baked mip through an existing BC3 or
+/// BC7 view. A buffer upload can supply the same blocks to each format.
+/// After a texture copy the blocks are taken from the resulting mip.
+#[cfg(windows)]
+fn copy_compressed_bake_views(
+    list: &crate::host::HostList,
+    dst: CopyLocation,
+    baked: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    uploaded: Option<CopyLocation>,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let mip = dst.footprint.offset as u32;
+    let Some((footprint, views)) = crate::resource::compressed_bake_views(
+        dst.resource, mip, uploaded.map(|source| source.footprint),
+    ) else {
+        return;
+    };
+    let mut views = views.into_iter().filter_map(|(view, footprint)| {
+        let previous = crate::resource::made_copy(view.get())?;
+        Some((view, footprint, previous))
+    }).peekable();
+    if views.peek().is_none() || crate::resource::made_copy(dst.resource).is_none_or(|copy| copy.base != 0) {
+        return;
+    }
+    let mut staging_buffer = None;
+    let mut from = match uploaded {
+        Some(uploaded) => uploaded,
+        None => {
+            let Some(buffer) = footprint.bytes().and_then(|bytes| list.bake_staging(bytes)) else { return };
+            let staging = CopyLocation { resource: buffer.as_raw().cast_const().cast(), kind: 1, footprint };
+            let source = CopyLocation { resource: baked.as_raw().cast_const().cast(), ..dst };
+            ensure_state(list, dst.resource, COPY_SOURCE);
+            // SAFETY: an open list in the copy states; the staging buffer
+            // holds the complete block-compressed mip.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.list.CopyTextureRegion((&raw const staging).cast(), 0, 0, 0, (&raw const source).cast(), None);
+                list.list.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            staging_buffer = Some(buffer);
+            staging
+        }
+    };
+    for (held, footprint, _previous) in views {
+        let view = held.get();
+        crate::resource::prepare_compressed_copy_destination(view);
+        let Some(copy) = crate::resource::host_copy(view).filter(|copy| copy.base == 0) else { continue };
+        let texture = &copy.texture;
+        initialize_copy_destination(list, view, texture);
+        if !crate::texture::remember_baked_view(view, &copy) {
+            continue;
+        }
+        crate::texture::card_writes(list, view, texture, Some(mip));
+        ensure_state(list, view, COPY_DEST);
+        let to = CopyLocation { resource: texture.as_raw().cast_const().cast(), ..dst };
+        from.footprint = footprint;
+        // SAFETY: both locations are live, in copy states, with a complete
+        // level and a block footprint of the destination's format.
+        unsafe { list.list.CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), None) };
+        list.note_texture_write(view, texture);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("baked texture view {view:?} copied from {src:?} mip {mip} {footprint:?}", src = dst.resource));
+    }
+    if let Some(buffer) = staging_buffer {
+        // SAFETY: the last copy read this buffer, so the next bake or a
+        // replay of this list may begin with the buffer in COMMON again.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+    }
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]

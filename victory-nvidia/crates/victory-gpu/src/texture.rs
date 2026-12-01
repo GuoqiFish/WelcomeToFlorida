@@ -570,6 +570,34 @@ pub(crate) fn let_go_idle() {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+/// Writes replicated into a placed view, valid only while its guest pages
+/// still describe the same allocation. The host copy owns the ticket.
+static BAKED_VIEWS: std::sync::OnceLock<Mutex<HashMap<usize, std::sync::Weak<crate::texback::Ticket>>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn remember_baked_view(resource: This, copy: &crate::resource::HostTexture) -> bool {
+    if let Some(ticket) = copy.bake_ticket.get() {
+        return ticket.valid();
+    }
+    let Some(new) = crate::texback::track_baked_view(resource) else { return false };
+    let mut views = BAKED_VIEWS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let ticket = copy.bake_ticket.get_or_init(|| new);
+    let valid = ticket.valid();
+    if valid {
+        views.insert(resource as usize, Arc::downgrade(ticket));
+    }
+    drop(views);
+    #[cfg(feature = "diagnostics")]
+    if valid && let Some((at, _)) = crate::resource::texture_memory(resource) {
+        // SAFETY: the caller holds the host copy.
+        let desc = unsafe { copy.texture.GetDesc() };
+        tracing::info!(resource = ?resource, address = ?at, width = desc.Width, height = desc.Height,
+            mips = desc.MipLevels, format = desc.Format.0, frame = crate::frame::current(),
+            "a baked texture view received GPU data");
+    }
+    valid
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
@@ -637,15 +665,30 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
+    if HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
+    {
+        return true;
+    }
+    let Some(views) = BAKED_VIEWS.get() else { return false };
+    let mut views = views.lock().unwrap_or_else(|e| e.into_inner());
+    if let std::collections::hash_map::Entry::Occupied(entry) = views.entry(resource) {
+        if entry.get().upgrade().is_some_and(|ticket| ticket.valid()) {
+            return true;
+        }
+        entry.remove();
+    }
+    false
 }
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
+    if let Some(views) = BAKED_VIEWS.get() {
+        views.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
+    }
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
@@ -774,14 +817,8 @@ thread_local! {
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written {
+    // Keep the GPU's contents while they still belong to this texture.
+    if host_wrote(resource as usize) {
         return;
     }
     // Once a list for each first level; not again for one that the list's
@@ -1002,6 +1039,9 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        if self.copy.bake_invalid() {
+            return None;
+        }
         // Adapted from Ahyildiz's VIctory-NVIDIA 3f6ba01. A deferred upload
         // can outlive the list that copied baked texels into its host copy.
         if prelude_recheck() && self.copy.gpu_written.load(std::sync::atomic::Ordering::Acquire) {
@@ -1090,7 +1130,7 @@ fn record_upload(
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    if !staging.uploaded.load(Relaxed) && crate::pool::is_pooled(texture) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1467,8 +1507,8 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+        if !alone && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
+            if !exact && last.asked != 0 && !changed {
                 return 0;
             }
             last.asked = now;
@@ -1497,10 +1537,10 @@ impl Staging {
         let mut blind = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            let unwritten = last.asked != 0 && !changed;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -2136,6 +2176,9 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
+    // The published descriptor still names the previous copy. Fill the
+    // replacement from its base so this upload can publish the new view.
+    let first = if copy.grown.load(std::sync::atomic::Ordering::Acquire) { copy.base } else { first };
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();

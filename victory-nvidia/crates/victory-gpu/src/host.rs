@@ -853,6 +853,10 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+pub(crate) fn host_made() -> Option<&'static Host> {
+    HOST.get().and_then(Option::as_ref)
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -919,6 +923,7 @@ fn create() -> windows::core::Result<Host> {
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
+        crate::pipeline::samplers::prime(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -1038,6 +1043,24 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn baked_texture_staging_reuses_space_and_keeps_replaced_buffers_alive() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+        use windows::core::Interface;
+        let Some(host) = super::host() else { return };
+        let list = host.new_list().unwrap();
+        let small = list.bake_staging(16 << 10).unwrap();
+        let fits = list.bake_staging(64 << 10).unwrap();
+        assert_eq!(small.as_raw(), fits.as_raw());
+
+        let grown = list.bake_staging(128 << 10).unwrap();
+        assert_ne!(small.as_raw(), grown.as_raw());
+        assert_eq!(grown.as_raw(), list.bake_staging(32 << 10).unwrap().as_raw());
+        assert!(list.deferred().kept.iter().any(|kept| {
+            kept.cast::<ID3D12Resource>().is_ok_and(|buffer| buffer.as_raw() == small.as_raw())
+        }));
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -2368,8 +2391,11 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
-    /// Title-filled host textures overwritten by copies or resolves in this list.
-    texture_writes: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    /// Title-filled host copies written by this list, and the title address
+    /// of a grown copy whose views must be published after this submission.
+    texture_writes: Vec<(std::sync::Arc<crate::resource::HostTexture>, Option<u64>)>,
+    /// Shared GPU staging for the baked texture views in this recording.
+    bake_staging: Option<(ID3D12Resource, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2865,14 +2891,13 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            return true;
         }
-    }
-    *ranges = out;
+        false
+    });
 }
 
 /// Whether anything is in the air.
@@ -5029,8 +5054,9 @@ impl Host {
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
+                        "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY={}) of {} lists{}{}",
                         flights.len(),
+                        if relay_exact() { 2 } else { 1 },
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
@@ -7019,7 +7045,7 @@ impl HostList {
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
             // into this one.
-            if crate::pool::on() && *first_upload {
+            if *first_upload && crate::pool::is_pooled(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -7599,6 +7625,26 @@ impl HostList {
         }
     }
 
+    /// The buffer for copying baked texture blocks through different views.
+    /// The caller returns it to COMMON after recording a copy. A smaller
+    /// buffer displaced by a later request remains alive through execution.
+    pub(crate) fn bake_staging(&self, bytes: u64) -> Option<ID3D12Resource> {
+        let mut deferred = self.deferred();
+        if let Some((buffer, capacity)) = &deferred.bake_staging
+            && *capacity >= bytes
+        {
+            return Some(buffer.clone());
+        }
+        let capacity = bytes.next_multiple_of(64 << 10);
+        let buffer = host()?.uav_buffer(capacity)?;
+        let previous = deferred.bake_staging.replace((buffer.clone(), capacity));
+        drop(deferred);
+        if let Some((previous, _)) = previous {
+            self.keep(&previous);
+        }
+        Some(buffer)
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -7676,18 +7722,31 @@ impl HostList {
     /// Record a write to the host copy held by this list's GPU commands.
     pub(crate) fn note_texture_write(&self, resource: crate::object::This, texture: &ID3D12Resource) {
         const TARGET_DEPTH_UNORDERED: u32 = 0x7;
-        if crate::texture::prelude_uploads()
-            && let Some(copy) = crate::resource::made_copy(resource)
+        if let Some(copy) = crate::resource::made_copy(resource)
             && copy.flags() & TARGET_DEPTH_UNORDERED == 0
             && copy.texture.as_raw() == texture.as_raw()
         {
-            self.deferred().texture_writes.push(copy);
+            let grown = if copy.grown.load(Ordering::Acquire) {
+                crate::resource::texture_memory(resource)
+                    .and_then(|(address, _)| (!address.is_null()).then_some(address as u64))
+            } else {
+                None
+            };
+            if grown.is_some() || crate::texture::prelude_uploads() {
+                self.deferred().texture_writes.push((copy, grown));
+            }
         }
     }
 
     fn publish_texture_writes(&self) {
-        for copy in &self.deferred().texture_writes {
+        for (copy, grown) in &self.deferred().texture_writes {
+            if copy.bake_invalid() {
+                continue;
+            }
             copy.gpu_written.store(true, Ordering::Release);
+            if let Some(address) = *grown && copy.grown.swap(false, Ordering::AcqRel) {
+                crate::descriptor::host::levels_changed_after(address);
+            }
         }
     }
 

@@ -7,6 +7,9 @@ param(
     [string]$DataDirectory = (Join-Path $env:LOCALAPPDATA 'WelcomeToFlorida/nvidia/data'),
     [string]$CacheDirectory = (Join-Path $env:LOCALAPPDATA 'WelcomeToFlorida/nvidia/cache'),
     [switch]$WarmCache,
+    [switch]$OrderedStaticSamplers,
+    [switch]$TextureFastQueue,
+    [switch]$SdrToneCurve,
     [switch]$NativeSwapChain,
     [switch]$ImmediatePresent
 )
@@ -50,6 +53,15 @@ $profile['VICTORY_CACHE_DIR'] = $cache
 $profile['VICTORY_STREAMLINE_DIR'] = $StreamlineDirectory
 $profile['VICTORY_STREAMLINE_PRESENT'] = $(if ($NativeSwapChain) { '0' } else { '1' })
 $profile['VICTORY_TEARING'] = $(if ($ImmediatePresent) { '1' } else { '0' })
+if ($SdrToneCurve) {
+    $profile['VICTORY_SDR_TONE_CURVE'] = '1'
+}
+if ($OrderedStaticSamplers) {
+    $profile['VICTORY_SAMPLER_ORDER'] = '1'
+}
+if ($TextureFastQueue) {
+    $profile['VICTORY_TEXTURE_FAST_QUEUE'] = '1'
+}
 
 $launch = [Diagnostics.ProcessStartInfo]::new()
 $launch.UseShellExecute = $false

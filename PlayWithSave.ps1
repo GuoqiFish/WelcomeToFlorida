@@ -5,6 +5,9 @@ param(
     [string]$DataDirectory = (Join-Path $env:LOCALAPPDATA 'WTFVI/Data'),
     [string]$GameDirectory,
     [string]$StreamlineDirectory,
+    [switch]$OrderedStaticSamplers,
+    [switch]$TextureFastQueue,
+    [switch]$SdrToneCurve,
     [switch]$NativeSwapChain,
     [switch]$ImmediatePresent
 )

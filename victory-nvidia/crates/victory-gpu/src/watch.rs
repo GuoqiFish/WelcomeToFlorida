@@ -393,6 +393,23 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// Limit the unrequested pages scanned by a submission-wide query.
+/// Based on VIctory-NVIDIA #4571. Keep the existing limit until measured here.
+fn once_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let Some(kb) = std::env::var("VICTORY_ASK_ONCE_GAP_KB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        else {
+            return AHEAD_GAP;
+        };
+        let pages = (kb.saturating_mul(1024) / PAGE).min(AHEAD_MAX);
+        tracing::info!(kb = pages * (PAGE / 1024), "submission write-watch gap (VICTORY_ASK_ONCE_GAP_KB)");
+        pages
+    })
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -400,6 +417,10 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    ask_ahead_with_gap(ranges, AHEAD_GAP);
+}
+
+fn ask_ahead_with_gap(ranges: &[(usize, usize)], gap: usize) {
     if ranges.len() < 2 {
         return;
     }
@@ -437,7 +458,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -644,8 +665,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    keep_asking(ranges, once_gap());
+}
+
+fn keep_asking(ranges: &[(usize, usize)], gap: usize) {
     ask_once_end();
-    ask_ahead(ranges);
+    ask_ahead_with_gap(ranges, gap);
     ask_rest(ranges);
 }
 
@@ -786,6 +811,20 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with(start, end, guarded, |pages| pages.map(|(&page, &asking)| (page, asking)).collect())
+}
+
+/// Checks for a newer write without collecting the journal's page records.
+pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
+    writes_with(start, end, guarded, |mut pages| pages.any(|(_, &asking)| asking > since))
+}
+
+fn writes_with<T>(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    project: impl Fn(std::collections::btree_map::Range<'_, usize, u64>) -> T,
+) -> Option<(u64, T)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -793,7 +832,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| project(j.written.range(first..last));
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -3418,6 +3457,20 @@ mod tests {
         let (later, again) = writes(p + PAGE, p + 2 * PAGE, false).expect("watched");
         assert!(later > now);
         assert_eq!(new(again), [(p / PAGE + 1, now)]);
+        assert_eq!(writes_since(start, end, false, none).map(|(_, changed)| changed), Some(true));
+        assert_eq!(writes_since(start, end, false, now).map(|(_, changed)| changed), Some(false));
+        assert_eq!(writes_since(start, p + PAGE, false, none).map(|(_, changed)| changed), Some(false));
+
+        // The summary records newly observed writes for subsequent page queries.
+        // SAFETY: committed pages of ours.
+        unsafe { ((p + 2 * PAGE + 8) as *mut u8).write(2) };
+        let (summary, changed) = writes_since(start, end, false, later).expect("watched");
+        assert!(changed);
+        let (_, after_summary) = writes(start, end, false).expect("watched");
+        assert_eq!(
+            after_summary.into_iter().filter(|&(_, asking)| asking > later).collect::<Vec<_>>(),
+            [(p / PAGE + 2, summary)]
+        );
         let mut plain = vec![0u8; PAGE];
         assert!(
             writes(
@@ -3816,6 +3869,41 @@ mod tests {
         assert!(batch_writes.is_some_and(|(_, pages)| pages.iter().any(|&(page, _)| page == batch[0].0 / PAGE)));
         assert!(after.is_none());
         assert!(batch_after.is_some());
+    }
+
+    #[test]
+    fn submission_gap_does_not_hide_later_reads() {
+        const SIZE: usize = 2 * 1024 * 1024;
+        for (gap, joins_gap) in [(512 * 1024 / PAGE, false), (AHEAD_GAP, true)] {
+            // SAFETY: a fresh write-watched allocation, released below.
+            let p = unsafe {
+                VirtualAlloc(std::ptr::null_mut(), SIZE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            assert_ne!(p, 0);
+            let middle = p + SIZE / 2;
+            // SAFETY: these three locations are within the allocation.
+            unsafe {
+                (p as *mut u8).write_volatile(1);
+                (middle as *mut u8).write_volatile(1);
+                ((p + SIZE - PAGE) as *mut u8).write_volatile(1);
+            }
+            let ranges = [(p, p + PAGE), (p + SIZE - PAGE, p + SIZE)];
+            keep_asking(&ranges, gap);
+            let endpoints = ranges.map(|(start, end)| asked(start, end));
+            let queried_middle = asked(middle, middle + PAGE);
+            let middle_writes = writes(middle, middle + PAGE, false);
+            ask_once_end();
+            // SAFETY: the same allocation.
+            unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+
+            for ((start, _), result) in ranges.into_iter().zip(endpoints) {
+                let (_, written) = result.expect("the submitted range was queried");
+                assert!(written.iter().any(|&(page, _)| page == start / PAGE));
+            }
+            assert_eq!(queried_middle.is_some(), joins_gap);
+            let (_, written) = middle_writes.expect("the middle range is write-watched");
+            assert!(written.iter().any(|&(page, _)| page == middle / PAGE));
+        }
     }
 
     /// The runtime maps a view and then tells us; a copy's refresh on another

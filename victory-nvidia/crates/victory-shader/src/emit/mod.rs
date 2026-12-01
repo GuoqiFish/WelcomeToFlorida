@@ -196,6 +196,13 @@ pub fn early_depth() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
 }
 
+/// Applies the optional SDR curve to the two recognized Series S tone shaders.
+/// The shader and pipeline caches key on this translation setting.
+pub fn sdr_tone_curve() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SDR_TONE_CURVE").is_some_and(|v| v == "1"))
+}
+
 /// What a pixel program gets of its console code's early depth test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EarlyDepth {

@@ -477,6 +477,12 @@ pub(crate) fn take_left_out() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
+#[cfg(all(windows, feature = "diagnostics"))]
+const BUILDER_DISABLED: &str = "a stage of the ray-tracing structure builder, which is off";
+#[cfg(all(windows, feature = "diagnostics"))]
+static BUILDER_DISABLED_DROPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
@@ -527,9 +533,15 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
+        let why = skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+            .or_else(|| make::missing(&p.host));
+        if why.as_deref() == Some("being made") {
+            crate::capture::op(0, || {
+                format!("pending host PSO {} shaders={:?}", p.host.key(), p.shaders)
+            });
+        }
+        why
     };
     if let Some(why) = why {
         note_why(why);
@@ -544,11 +556,22 @@ pub(crate) fn note_why(why: String) {
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
+/// The same reason can occur thousands of times per frame with BVH off.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_disabled_builder_drop() {
+    crate::capture::op(0, || format!("DROPPED {BUILDER_DISABLED}"));
+    BUILDER_DISABLED_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The drops counted since the last call, most first (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
+    let builder = BUILDER_DISABLED_DROPS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if builder != 0 {
+        drops.push((BUILDER_DISABLED.to_owned(), builder));
+    }
     // Frame reports only show the first 40 reasons. Keep ties ordered so
     // a HashMap iteration order change cannot change which reasons appear.
     drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -770,6 +793,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod samplers;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -789,7 +814,19 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    samplers::use_folder(dir.clone());
     library::use_pipeline_cache(dir);
+}
+
+/// Precompile a shader and record its static samplers for ordered PSO warmup.
+#[cfg(windows)]
+pub fn precompile_shader(container: &[u8]) -> Result<bool, String> {
+    let was_cached = crate::shader_cache::precompile(container)?;
+    if samplers::enabled() {
+        let shader = crate::shader_cache::host_shader(container)?;
+        samplers::know(&shader.static_samplers);
+    }
+    Ok(was_cached)
 }
 
 /// Saves the pipeline cache now if anything was added (at the end of a run).
@@ -800,6 +837,27 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn disabled_builder_drops_are_counted_and_drained() {
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..1024 {
+                        super::note_disabled_builder_drop();
+                    }
+                });
+            }
+        });
+        let count = super::take_drops()
+            .into_iter()
+            .find(|(reason, _)| reason == super::BUILDER_DISABLED);
+        assert_eq!(count.map(|(_, count)| count), Some(4096));
+        assert!(
+            super::take_drops().iter().all(|(reason, _)| reason != super::BUILDER_DISABLED)
+        );
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

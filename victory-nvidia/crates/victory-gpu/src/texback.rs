@@ -59,18 +59,25 @@ pub(crate) fn wanted(resource: This) -> bool {
 
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
-struct Ticket {
+pub(crate) struct Ticket {
     owner: usize,
     at: usize,
     end: usize,
     valid: AtomicBool,
+    invalidate_on_replacement: bool,
+}
+
+impl Ticket {
+    pub(crate) fn valid(&self) -> bool {
+        self.valid.load(Ordering::Acquire)
+    }
 }
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
-fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+fn track(owner: usize, at: usize, end: usize, invalidate_on_replacement: bool) -> Arc<Ticket> {
+    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), invalidate_on_replacement });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
@@ -86,6 +93,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
+            return false;
         }
         true
     });
@@ -96,12 +104,24 @@ pub(crate) fn released(owner: usize) {
 }
 
 pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.at == at);
+    invalidate(|ticket| ticket.invalidate_on_replacement && ticket.at == at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
     let end = at.saturating_add(len);
     invalidate(|ticket| at < ticket.end && ticket.at < end);
+}
+
+/// A baked view is tied to the pages of its allocation. Creating another
+/// resource over the same pages does not replace their contents.
+pub(crate) fn track_baked_view(resource: This) -> Option<Arc<Ticket>> {
+    let _mapping = crate::watch::title_memory_reading();
+    let (_, at, size) = crate::resource::title_texture(resource)?;
+    let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+    Some(track(resource as usize, at, end, false))
 }
 
 pub(crate) struct Target {
@@ -117,7 +137,7 @@ impl Target {
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
-        let ticket = track(resource as usize, at, end);
+        let ticket = track(resource as usize, at, end, true);
         Some(Self { copy, layout, ticket })
     }
 
@@ -255,9 +275,9 @@ mod tests {
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {
-        let first = track(91, 0x1000, 0x2000);
-        let next = track(92, 0x2000, 0x3000);
-        let far = track(93, 0x4000, 0x5000);
+        let first = track(91, 0x1000, 0x2000, true);
+        let next = track(92, 0x2000, 0x3000, true);
+        let far = track(93, 0x4000, 0x5000, true);
 
         remapped(0x0f00, 0x200);
         assert!(!first.valid.load(Ordering::Acquire));
@@ -268,6 +288,6 @@ mod tests {
 
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
-        assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+        assert!(track(94, 0x2000, 0x3000, true).valid());
     }
 }

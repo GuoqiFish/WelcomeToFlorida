@@ -1483,10 +1483,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             && generated > 1
             && let Some(get_state) = functions.dlssg_get_state
         {
-            let mut state = abi::DlssgState::default();
-            // SAFETY: a structure to fill, no options.
-            let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-            let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
+            let most = framegen_state(get_state, &viewport).map_or(1, |state| state.num_frames_to_generate_max.max(1));
             if generated > most {
                 tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
                 generated = most;
@@ -1625,6 +1622,14 @@ pub(crate) fn shown_per_frame() -> u32 {
     FG_PER.load(Relaxed).max(1)
 }
 
+/// Streamline still fills the DLSS-G state when it warns that VRAM is over budget.
+fn framegen_state(get_state: abi::SlDlssgGetState, viewport: &abi::ViewportHandle) -> Option<abi::DlssgState> {
+    let mut state = abi::DlssgState::default();
+    // SAFETY: live viewport and output pointers, with no estimate options.
+    let code = unsafe { get_state(viewport, &mut state, std::ptr::null()) };
+    matches!(code, 0 | abi::WARN_OUT_OF_VRAM).then_some(state)
+}
+
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
@@ -1642,13 +1647,11 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     }
     spent(T_MARKERS, began);
     if calls.framegen_on {
-        let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let asked = std::time::Instant::now();
-        // SAFETY: a structure to fill, no options (no estimate asked).
-        let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+        let state = framegen_state(get_state, &viewport);
         spent(T_STATE, asked);
-        if code == 0 {
+        if let Some(state) = state {
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -1979,5 +1982,42 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod framegen_state_tests {
+    use super::{VIEWPORT_FG, abi, framegen_state};
+
+    unsafe extern "C" fn report<const CODE: i32>(
+        _: *const abi::ViewportHandle,
+        state: *mut abi::DlssgState,
+        _: *const abi::DlssgOptions,
+    ) -> i32 {
+        // SAFETY: framegen_state passes a writable DlssgState.
+        let state = unsafe { &mut *state };
+        state.num_frames_to_generate_max = 5;
+        state.num_frames_actually_presented = 2;
+        state.status = 8;
+        CODE
+    }
+
+    #[test]
+    fn dlssg_state_keeps_the_generation_limit_and_present_count_on_vram_warning() {
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        for get_state in [report::<0> as abi::SlDlssgGetState, report::<{ abi::WARN_OUT_OF_VRAM }>] {
+            let state = framegen_state(get_state, &viewport).unwrap();
+            assert_eq!(state.num_frames_to_generate_max, 5);
+            assert_eq!(state.num_frames_actually_presented, 2);
+            assert_eq!(state.status, 8);
+        }
+    }
+
+    #[test]
+    fn dlssg_state_discards_output_written_by_a_failed_query() {
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        assert!(framegen_state(report::<15>, &viewport).is_none());
+        assert!(framegen_state(report::<20>, &viewport).is_none());
+        assert!(framegen_state(report::<25>, &viewport).is_none());
     }
 }
