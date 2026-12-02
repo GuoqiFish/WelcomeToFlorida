@@ -1,5 +1,6 @@
 //! The single-executable Windows launcher and its game worker.
 
+mod maintenance;
 mod window;
 
 use std::collections::BTreeMap;
@@ -143,6 +144,10 @@ impl Paths {
 
     fn sdk(&self) -> PathBuf {
         self.root().join(r"nvidia\sdk")
+    }
+
+    fn imported_sdk(&self) -> PathBuf {
+        self.root().join(r"nvidia\imported-sdk\2.14.16")
     }
 
     fn config(&self) -> PathBuf {
@@ -608,16 +613,7 @@ fn run_game(
         .env("VICTORY_MENU_RESTART_FILE", &restart_request)
         .env("VICTORY_CRASH_LOG", session.join(CRASH_LOG));
 
-    // SAFETY: ownership of the job handle is transferred to OwnedHandle.
-    let job = unsafe {
-        let handle = CreateJobObjectW(None, GAME_JOB).context("无法创建游戏进程跟踪对象。")?;
-        OwnedHandle::from_raw_handle(handle.0)
-    };
-    let active = active_processes(&job).context("无法检查现有游戏进程。")?;
-    ensure!(
-        active == 0,
-        "已有游戏实例正在运行。请从游戏窗口退出后再试。\n同一实例正在运行的进程数 {active}"
-    );
+    let job = idle_game_job()?;
 
     if settings.fidelityfx {
         report_progress(LaunchUpdate::UsingFidelityFx);
@@ -691,6 +687,20 @@ fn run_game(
     Ok(false)
 }
 
+fn idle_game_job() -> Result<OwnedHandle> {
+    // SAFETY: ownership of the job handle is transferred to OwnedHandle.
+    let job = unsafe {
+        let handle = CreateJobObjectW(None, GAME_JOB).context("无法创建游戏进程跟踪对象。")?;
+        OwnedHandle::from_raw_handle(handle.0)
+    };
+    let active = active_processes(&job).context("无法检查现有游戏进程。")?;
+    ensure!(
+        active == 0,
+        "已有游戏实例正在运行。请从游戏窗口退出后再试。\n同一实例正在运行的进程数 {active}"
+    );
+    Ok(job)
+}
+
 fn active_processes(job: &OwnedHandle) -> Result<u32> {
     let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
     // SAFETY: info is a writable accounting structure of the indicated size.
@@ -736,10 +746,11 @@ fn streamline_dir(
     let target = paths.sdk();
     let bin = target.join(STREAMLINE_BIN);
     let existing = std::env::var_os("VICTORY_STREAMLINE_DIR").map(PathBuf::from);
+    let imported = paths.imported_sdk().join(r"bin\x64");
     let shared = paths.local.join(r"victory\nvidia-sdk").join(STREAMLINE_BIN);
     if let Some(dir) = existing
         .into_iter()
-        .chain([bin.clone(), shared])
+        .chain([imported, bin.clone(), shared])
         .find(|dir| dir.is_absolute() && complete(dir))
     {
         report_progress(LaunchUpdate::UsingInstalledNvidia);

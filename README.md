@@ -10,6 +10,10 @@
 
 「帧生成」可选关闭（默认）或 2× 至 6×，在 DLSS Quality 和 Performance 下可用，保存后下次启动生效。实际倍率由显卡和驱动决定。Windows 需开启硬件加速 GPU 调度。启动日志记录请求倍率，游戏日志记录 Streamline 的支持情况和实际倍率。[NVIDIA Streamline 帧生成文档](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuideDLSS_G.md)
 
+「配置 → 清除着色器缓存」会在确认后清除当前已保存缓存目录中的 `shaders` 和 `pipelines`，下次启动游戏时重新编译。游戏运行或正在启动时，此按钮不可用。
+
+「配置 → 导入 NVIDIA SDK」可离线导入官方的 `streamline-sdk-v2.14.16.zip`（Windows x64）。启动器核对 ZIP 的官方 SHA-256，将 DLSS 和帧生成组件安装到 `%LOCALAPPDATA%\WelcomeToFlorida\nvidia\imported-sdk\2.14.16` 并保存所选目录。已有解压目录时，也可以用「Streamline → 浏览」选择 `bin\x64`。[官方 ZIP 与 SHA-256](https://github.com/NVIDIA-RTX/Streamline/releases/expanded_assets/v2.14.16)
+
 游戏中按 F1 可调整渲染选项。「SAVE FOR NEXT START」保存到 `%LOCALAPPDATA%\WelcomeToFlorida\victory-settings.txt`，下次通过单文件启动器启动时自动加载。「SAVE AND RESTART NOW」保存后重新启动游戏。「RESET ALL TO PLAY DEFAULTS」清除 F1 设置，下次启动时恢复启动器预设。DLSS 和 FidelityFX 通过启动器的「配置」切换。
 
 点击「启动游戏」后，界面分别显示检查目录、下载 NVIDIA 组件、安装校验和启动进程的进度。下载会显示已接收大小，获取到总大小时也会显示百分比。连接、解压等没有百分比的阶段会滚动显示等待状态。已有合用组件或选择 FidelityFX 时，对应阶段会标记为跳过。总进度按已处理的阶段计算，游戏进程启动后达到 100%。

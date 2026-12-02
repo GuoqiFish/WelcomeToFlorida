@@ -37,7 +37,7 @@ use windows::{
             },
             Input::KeyboardAndMouse::EnableWindow,
             Shell::{
-                Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+                Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
                 FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog,
                 IFileOpenDialog, IFileSaveDialog, IShellItem, SEE_MASK_FLAG_NO_UI,
                 SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, ShellExecuteExW,
@@ -54,6 +54,7 @@ use super::{
     DlssMode, ErrorReport, FrameGeneration, LaunchUpdate, Paths, Settings, export_logs, now,
     start_game,
 };
+use super::maintenance::{clear_shader_cache, import_nvidia_sdk};
 
 const TITLE: PCWSTR = w!("WelcomeToFlorida");
 const CLASS: PCWSTR = w!("WelcomeToFlorida.Launcher");
@@ -82,6 +83,8 @@ const UPSCALER: u16 = 107;
 const DETAILS: u16 = 108;
 const FRAME_GENERATION: u16 = 109;
 const BROWSE: u16 = 110;
+const CLEAR_CACHE: u16 = 114;
+const IMPORT_SDK: u16 = 115;
 
 const DIRECTORY_LABELS: [&str; 4] = ["游戏目录", "存档目录", "缓存目录", "Streamline"];
 const UPSCALER_CHOICES: [(&str, Option<DlssMode>); 3] = [
@@ -141,6 +144,7 @@ pub(super) fn run(paths: Paths) -> Result<()> {
     let mut expanded = false;
     let mut game_busy = false;
     let mut export_busy = false;
+    let mut maintenance_busy = false;
     let mut hidden = false;
     let mut message = MSG::default();
     loop {
@@ -164,7 +168,7 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                     }
                     Event::GameDone(result) => {
                         game_busy = false;
-                        window.enable(window.start, true);
+                        window.enable_game_actions(true);
                         match result {
                             Ok(()) => {
                                 window.set_status("游戏已退出。可打开日志目录或导出诊断 ZIP。")
@@ -186,21 +190,50 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                             Err(error) => window.show_error(error.into()),
                         }
                     }
+                    Event::MaintenanceDone(result) => {
+                        maintenance_busy = false;
+                        window.enable_game_actions(true);
+                        window.enable(window.save, true);
+                        match result {
+                            Ok(Maintenance::CacheCleared(0)) => {
+                                window.set_status("当前目录没有着色器或管线缓存。")
+                            }
+                            Ok(Maintenance::CacheCleared(count)) => window.set_status(&format!(
+                                "已清除 {count} 个缓存子目录。下次启动游戏时会重建。"
+                            )),
+                            Ok(Maintenance::SdkImported(bin)) => {
+                                let mut updated = settings.clone();
+                                updated.streamline_dir = Some(bin.clone());
+                                match updated.save(&paths).with_context(|| format!(
+                                    "SDK 已导入，但无法保存启动器配置。\nSDK 目录 {}", bin.display()
+                                )) {
+                                    Ok(()) => {
+                                        settings = updated;
+                                        set_text(window.fields[3], &bin.to_string_lossy());
+                                        window.set_status("已导入 NVIDIA SDK。下次启动会使用本地组件。");
+                                    }
+                                    Err(error) => window.show_error(error.into()),
+                                }
+                            }
+                            Err(error) => window.show_error(error.into()),
+                        }
+                    }
                 }
             }
             if hidden
                 && !game_busy
                 && !export_busy
+                && !maintenance_busy
                 && !unsafe { IsWindowVisible(window.handle) }.as_bool()
             {
                 unsafe { DestroyWindow(window.handle) }.context("无法关闭启动器窗口。")?;
             }
         } else if message.hwnd == window.handle && message.message == ACTION {
             let outcome = match message.wParam.0 as u16 {
-                START if !game_busy => spawn_game(paths.clone(), settings.clone(), sender.clone())
+                START if !game_busy && !maintenance_busy => spawn_game(paths.clone(), settings.clone(), sender.clone())
                     .and_then(|()| {
                         game_busy = true;
-                        window.enable(window.start, false);
+                        window.enable_game_actions(false);
                         window.set_status("正在准备启动游戏…");
                         window.progress.begin();
                         window.layout(false, false)?;
@@ -222,7 +255,7 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                 DETAILS => window
                     .layout(editing, !expanded)
                     .map(|()| expanded = !expanded),
-                SAVE if editing && !expanded => window.read_settings(&paths).and_then(|updated| {
+                SAVE if editing && !expanded && !maintenance_busy => window.read_settings(&paths).and_then(|updated| {
                     updated.save(&paths).context("无法保存启动器配置。")?;
                     settings = updated;
                     window.set_profile(&settings);
@@ -239,6 +272,39 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                 UPSCALER if editing && !expanded => {
                     window.update_frame_generation();
                     Ok(())
+                }
+                CLEAR_CACHE if editing && !expanded && !game_busy && !maintenance_busy => {
+                    let cache = settings.resolved(&paths).cache_dir;
+                    cache.as_deref().context("无法判断缓存目录。")
+                        .and_then(|cache| {
+                            if confirm_clear_cache(window.handle, cache) {
+                                let paths = paths.clone();
+                                let settings = settings.clone();
+                                spawn_maintenance(&sender, move || {
+                                    clear_shader_cache(&paths, &settings).map(Maintenance::CacheCleared)
+                                })?;
+                                maintenance_busy = true;
+                                window.enable_game_actions(false);
+                                window.enable(window.save, false);
+                                window.set_status("正在清除着色器和管线缓存…");
+                            }
+                            Ok(())
+                        })
+                }
+                IMPORT_SDK if editing && !expanded && !game_busy && !maintenance_busy => {
+                    pick_sdk_zip(window.handle).context("无法选择 NVIDIA SDK ZIP。").and_then(|chosen| {
+                        if let Some(archive) = chosen {
+                            let paths = paths.clone();
+                            spawn_maintenance(&sender, move || {
+                                import_nvidia_sdk(&paths, &archive).map(Maintenance::SdkImported)
+                            })?;
+                            maintenance_busy = true;
+                            window.enable_game_actions(false);
+                            window.enable(window.save, false);
+                            window.set_status("正在校验并导入本地 NVIDIA SDK…");
+                        }
+                        Ok(())
+                    })
                 }
                 OPEN_LOGS => open_logs(window.handle, &paths.logs()),
                 EXPORT if !export_busy => pick_zip(window.handle, &paths.logs())
@@ -259,7 +325,7 @@ pub(super) fn run(paths: Paths) -> Result<()> {
                         }
                         Ok(())
                     }),
-                CLOSE if game_busy || export_busy => {
+                CLOSE if game_busy || export_busy || maintenance_busy => {
                     hidden = true;
                     unsafe {
                         let _ = ShowWindow(window.handle, SW_HIDE);
@@ -300,6 +366,25 @@ enum Event {
     GameProgress(LaunchUpdate),
     GameDone(Result<(), ErrorReport>),
     ExportDone(Result<usize>, PathBuf),
+    MaintenanceDone(Result<Maintenance>),
+}
+
+enum Maintenance {
+    CacheCleared(usize),
+    SdkImported(PathBuf),
+}
+
+fn spawn_maintenance(
+    sender: &Sender<Event>,
+    task: impl FnOnce() -> Result<Maintenance> + Send + 'static,
+) -> Result<()> {
+    let sender = sender.clone();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = sender.send(Event::MaintenanceDone(task()));
+        })
+        .context("无法创建启动器维护任务。")?;
+    Ok(())
 }
 
 fn spawn_game(paths: Paths, settings: Settings, sender: Sender<Event>) -> Result<()> {
@@ -318,6 +403,9 @@ struct Window {
     handle: HWND,
     profile: HWND,
     start: HWND,
+    clear_cache: HWND,
+    import_sdk: HWND,
+    save: HWND,
     configure: HWND,
     export: HWND,
     status: HWND,
@@ -537,12 +625,18 @@ impl Window {
                 &frame_generation_labels.each_ref().map(String::as_str),
             )?;
             settings_controls.push(frame_generation);
-            settings_controls.push(button("恢复默认", RESET, [384, 465, 107, 30], false, 0)?);
-            settings_controls.push(button("保存配置", SAVE, [501, 465, 113, 30], false, 0)?);
+            let clear_cache = button("清除着色器缓存…", CLEAR_CACHE, [26, 465, 163, 30], false, 0)?;
+            let import_sdk = button("导入 NVIDIA SDK…", IMPORT_SDK, [199, 465, 175, 30], false, 0)?;
+            let reset = button("恢复默认", RESET, [384, 465, 107, 30], false, 0)?;
+            let save = button("保存配置", SAVE, [501, 465, 113, 30], false, 0)?;
+            settings_controls.extend([clear_cache, import_sdk, reset, save]);
             Ok(Self {
                 handle,
                 profile,
                 start,
+                clear_cache,
+                import_sdk,
+                save,
                 configure,
                 export,
                 status,
@@ -563,6 +657,12 @@ impl Window {
         // SAFETY: the control belongs to this thread.
         unsafe {
             let _ = EnableWindow(control, enabled);
+        }
+    }
+
+    fn enable_game_actions(&self, enabled: bool) {
+        for control in [self.start, self.clear_cache, self.import_sdk] {
+            self.enable(control, enabled);
         }
     }
 
@@ -1108,6 +1208,32 @@ fn pick_folder(hwnd: HWND, current: &str) -> Result<Option<PathBuf>> {
                 .SetFolder(&folder)
                 .with_context(|| format!("打开目录 {}", current))?;
         }
+        chosen_path(hwnd, &picker.cast()?)
+    }
+}
+
+fn confirm_clear_cache(hwnd: HWND, cache: &Path) -> bool {
+    let text = HSTRING::from(format!(
+        "清除当前配置的着色器和管线缓存？\r\n\r\n{}\r\n\r\n将清除其中的 shaders 和 pipelines 目录。下次启动游戏时会重新编译，可能需要更长时间。",
+        cache.display()
+    ));
+    // SAFETY: the text and owner window are valid for this modal dialog.
+    unsafe { MessageBoxW(Some(hwnd), &text, TITLE, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
+}
+
+fn pick_sdk_zip(hwnd: HWND) -> Result<Option<PathBuf>> {
+    // SAFETY: the dialog is shown on its owning COM thread.
+    unsafe {
+        let picker: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+            .context("创建 Windows 文件选择窗口")?;
+        picker.SetOptions(
+            picker.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR,
+        )?;
+        picker.SetTitle(w!("导入 NVIDIA Streamline 2.14.16 Windows x64 ZIP"))?;
+        picker.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("NVIDIA SDK ZIP"),
+            pszSpec: w!("*.zip"),
+        }])?;
         chosen_path(hwnd, &picker.cast()?)
     }
 }

@@ -22,7 +22,7 @@ clap.workspace = true
 walkdir.workspace = true
 
 [features]
-wtf-launcher = ["dep:serde", "dep:tempfile", "dep:toml", "dep:windows", "dep:zip"]
+wtf-launcher = ["dep:serde", "dep:sha2", "dep:tempfile", "dep:toml", "dep:windows", "dep:zip"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
@@ -34,6 +34,7 @@ diagnostics = [
 
 [target.'cfg(windows)'.dependencies]
 serde = { workspace = true, optional = true }
+sha2 = { version = "0.10.9", optional = true }
 tempfile = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 windows = { workspace = true, optional = true, features = [
