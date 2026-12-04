@@ -17,6 +17,26 @@ WelcomeToFlorida 自有的兼容性探针、构建和测试脚本、项目文档
   victory-nvidia/docs/asset-policy.md 中的例外说明处理，该文件未获得该许可授权。
   静态采样器排序模块改编自 readmet3xt-lab/foxhound 的 297f58a，适用 GPL-3.0-or-later。
   纹理上传优先策略参考 trustno1-coder/VIctory-NVIDIA 的 #4756，适用 GPL-3.0-or-later。
+  回写任务分批参考 DoubleGhosty/cool_fox 的 #195，适用 GPL-3.0-or-later。
+  动态描述符归还时释放资源引用的实现参考 DoubleGhosty/cool_fox 的 #203，适用 GPL-3.0-or-later。
+  管线完成通知和慢任务并发参考 ProjectLeonida/mandy 的 #3132，适用 GPL-3.0-or-later。
+  离线保存宿主管线库参考 trustno1-coder/VIctory-NVIDIA 的 9232da79，适用 GPL-3.0-or-later。
+  网格着色器输出插值参考 trustno1-coder/VIctory-NVIDIA 的 #1979，适用 GPL-3.0-or-later。
+  只读深度绑定顺序修正参考 ProjectLeonida/mandy 的 #2965，适用 GPL-3.0-or-later。
+  线性渲染目标的回写参考 ProjectLeonida/mandy 的 #2915，适用 GPL-3.0-or-later。
+  BCPack BC7 字典索引修正参考 VIctory-NVIDIA 的 f9de61c5 和 ProjectLeonida/mandy 的 b589e0fe，适用 GPL-3.0-or-later。
+  烘焙写入范围及纹理页计数修正参考 ProjectLeonida/mandy 的 #3048、#3046 和它们注明的 TaynanGT/Vice-Tay af7a9ed，适用 GPL-3.0-or-later。
+  纹理池的分配冷却和空闲区间计数参考 readmet3xt-lab/foxhound 的 #499、#510，适用 GPL-3.0-or-later。
+  烘焙前全堆纹理扫描的耗时上限参考 readmet3xt-lab/foxhound 的 #525，适用 GPL-3.0-or-later。
+  保留仍被视图引用的旧纹理副本及无格式的 XG 布局查询分别参考 TrustNo1/Darner 的 3b2560f4 和 7778ff29，适用 GPL-3.0-or-later。
+  描述符分两阶段归还参考 TrustNo1/Darner 的 65fd27b7，适用 GPL-3.0-or-later。
+  自适应合并写监视查询参考 TrustNo1/Darner 的 askcost 模块及 58a9c07a，适用 GPL-3.0-or-later。
+  间接光 GPU 就绪检查参考 TrustNo1/Darner 的 a080db6（hamb），适用 GPL-3.0-or-later。
+  整数纹理的空描述符处理参考 readmet3xt-lab/foxhound 的 8e6b4c24，适用 GPL-3.0-or-later。
+  纹理等待上传时的旧视图兼容性检查参考同一提交，适用 GPL-3.0-or-later。
+  后台纹理上传失败时的回退参考同一提交，适用 GPL-3.0-or-later。
+  保留部分映射目标中已提交页面的写回参考 readmet3xt-lab/foxhound 的 de5ac0d1，适用 GPL-3.0-or-later。
+  小型 UAV 纹理随描述符分配的行为参考 seabed-dev 对 VIctory-NVIDIA 的 cfa18bfb，适用 GPL-3.0-or-later。
 - NVIDIA Streamline 和 DLSS 运行时由使用者从 NVIDIA 获取，适用随附的 NVIDIA 许可条款。
   启动时从用户指定的本地目录加载。
 - 根目录 Play-3D.cmd 改编自 cool_fox/Play-VIctory.cmd，适用 GPL-3.0-or-later，

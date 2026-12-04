@@ -1564,6 +1564,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        list.linear_target_written(record.resource);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -2557,6 +2558,100 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn linear_color_targets_return_pixels_to_title_memory() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        if !crate::switch::on("VICTORY_D3D12_WARP") {
+            return;
+        }
+        let host = crate::host::host().expect("a WARP host device");
+        let copy_back = crate::switch::on("VICTORY_LINEAR_TARGET_BACK");
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+
+        let target = |layout_word, samples| {
+            // A single RGBA8 color target, deliberately narrower than its row pitch.
+            let desc = [3u32, 0, 0, 0, 13, 0, 5, 0x1_0001, 28, samples, 0, layout_word, 1, 0];
+            let bytes = crate::resource::placed_bytes(&desc).unwrap() as usize;
+            // SAFETY: the allocation belongs to the test until the texture is released.
+            let at = unsafe { VirtualAlloc(null.cast(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            // SAFETY: `desc` holds the 56 bytes of a title resource description.
+            let desc = unsafe { desc.as_ptr().cast::<crate::resource::ResourceDesc>().read_unaligned() };
+            let mut texture = null;
+            assert_eq!(
+                crate::resource::create_at_address(
+                    null, at as u64, &desc, 0, null.cast(), &crate::object::IUNKNOWN, &mut texture,
+                ),
+                S_OK
+            );
+            (texture, at, bytes)
+        };
+
+        let writes = [(1, None), (0x100, None), (1, Some(1)), (0x100, Some(4)), (0, None)];
+        for (layout_word, source_samples) in writes {
+            let (texture, at, bytes) = target(layout_word, 1);
+            let (layout, address, size) = crate::resource::title_texture(texture).unwrap();
+            assert_eq!(address, at as usize);
+            assert!(size <= bytes);
+            // SAFETY: the title backing is mapped for `size` bytes.
+            unsafe { at.cast::<u8>().write_bytes(0x35, size) };
+
+            let source = source_samples.map(|samples| target(0, samples));
+            let cleared = source.map_or(texture, |(source, _, _)| source);
+            let mut list = null;
+            assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+            let mut descriptor = [0u64; 14];
+            let handle = descriptor.as_mut_ptr() as u64;
+            crate::descriptor::create_rtv(null, cleared, null.cast(), handle);
+            clear_rtv(list, handle, &[1.0, 0.0, 1.0, 1.0], 0, null.cast());
+            match source_samples {
+                Some(1) => copy_resource(list, texture, cleared),
+                Some(_) => resolve(list, texture, 0, cleared, 0, 28),
+                None => {}
+            }
+            assert_eq!(close(list), S_OK);
+            host.execute_sync_internal(host_list_held(list).unwrap());
+
+            // SAFETY: the list has finished and its title backing remains mapped.
+            let data = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) };
+            if layout_word == 0 {
+                assert!(data.iter().all(|&byte| byte == 0x35), "tiled target copied back");
+            } else {
+                let expected = if copy_back { [255, 0, 255, 255] } else { [0x35; 4] };
+                for y in 0..5 {
+                    for x in 0..13 {
+                        let offset = layout.offset(0, x, y, 0).unwrap() as usize;
+                        assert_eq!(
+                            data[offset..offset + 4],
+                            expected,
+                            "layout {layout_word:#x}, source samples {source_samples:?}, pixel {x},{y}"
+                        );
+                    }
+                }
+                let end_of_first_row = layout.offset(0, 12, 0, 0).unwrap() as usize + 4;
+                let start_of_next_row = layout.offset(0, 0, 1, 0).unwrap() as usize;
+                assert!(data[end_of_first_row..start_of_next_row].iter().all(|&byte| byte == 0x35));
+            }
+            assert_eq!(release(list), 0);
+            assert_eq!(release(texture), 0);
+            // SAFETY: no texture or list retains the guest allocation.
+            assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+            if let Some((texture, at, _)) = source {
+                assert_eq!(release(texture), 0);
+                // SAFETY: the source's allocation is no longer in use.
+                assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+            }
+        }
+        assert_eq!(release(allocator), 0);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

@@ -18,6 +18,8 @@
 //! reads are copied back too (about a megabyte per such list). The copy shows
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
+//!
+//! `VICTORY_LINEAR_TARGET_BACK=1` also copies written linear color targets.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -55,6 +57,11 @@ pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
     !kinds.is_empty()
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+}
+
+pub(crate) fn linear_targets() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_LINEAR_TARGET_BACK"))
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource

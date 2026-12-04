@@ -140,44 +140,49 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges {
+    spans: BTreeMap<u64, u64>,
+    free_bytes: u64,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges { spans: BTreeMap::from([(0, size)]), free_bytes: size }
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let (start, size, at) = self.spans.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
-        self.0.remove(&start);
+        self.spans.remove(&start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.spans.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.spans.insert(at + len, start + size - at - len);
         }
+        self.free_bytes -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        self.free_bytes += len;
+        if let Some((&before, &size)) = self.spans.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.spans.remove(&before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.spans.remove(&(start + len)) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.spans.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.free_bytes == size
     }
 }
 
@@ -226,18 +231,20 @@ impl<B: Clone> Pool<B> {
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, make)
+        self.take_ripe(len, align, now, Ripe::ALL, || true, make)
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
-    /// ahead too, when few are empty.
+    /// ahead too, when few are empty and the growth policy permits it.
     fn take_ripe(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         ripe: Ripe,
+        may_grow: impl Fn() -> bool,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -268,7 +275,7 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
-                let memory = self.grow(now, &mut make)?;
+                let memory = self.grow(now, &may_grow, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
@@ -282,7 +289,7 @@ impl<B: Clone> Pool<B> {
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(self.block_size)).count();
             if empty < self.block_count_for(ripe.ahead)
-                && let Some(memory) = self.grow(now, &mut make)
+                && let Some(memory) = self.grow(now, &may_grow, &mut make)
             {
                 self.add(memory, ripe.started);
             }
@@ -314,8 +321,8 @@ impl<B: Clone> Pool<B> {
         (Piece { block: i, start, len }, block.memory.clone(), again)
     }
 
-    fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
+    fn grow(&mut self, now: u64, may_grow: &impl Fn() -> bool, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
+        if now < self.retry_growth_at || !may_grow() {
             return None;
         }
         let block = make();
@@ -378,6 +385,11 @@ impl<B: Clone> Pool<B> {
         }
     }
 
+    fn free_bytes(&self) -> u64 {
+        self.blocks.iter().flatten().map(|block| block.free.free_bytes).sum()
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -398,13 +410,10 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Bytes of the pieces textures hold now.
-static HELD: AtomicU64 = AtomicU64::new(0);
-
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Bytes that can be reused from existing texture blocks. A range leaves
+/// the free spans as soon as it is reserved and returns after it has rested.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * texture_block_size()).saturating_sub(HELD.load(Ordering::Relaxed))
+    lock(&TEXTURES).free_bytes()
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -430,18 +439,19 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let may_grow = || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
+        !speculative || crate::residency::allow_staging_growth(false)
+    };
+    let make = || {
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
-    })?;
+    };
+    let (piece, memory, again) = lock(&STAGING).take_ripe(bytes, 512, now(), Ripe::ALL, may_grow, make)?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -497,7 +507,6 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             lock(&TEXTURES).give(gone.piece, now());
         }
         left
@@ -752,7 +761,7 @@ pub(crate) unsafe fn texture(
         if in_use_only {
             pool.take_in_use(len, align, tick, ripe.finished)
         } else {
-            pool.take_ripe(len, align, tick, ripe, make)
+            pool.take_ripe(len, align, tick, ripe, || true, make)
         }
     }?;
     let mut made: Option<ID3D12Resource> = None;
@@ -761,7 +770,6 @@ pub(crate) unsafe fn texture(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
@@ -828,6 +836,36 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn denying_speculative_growth_leaves_required_growth_and_reuse_available() {
+        let mut pool = Pool::new(STAGING_KEPT);
+        let no_allocation = || panic!("the policy does not allow an allocation");
+        assert!(pool.take_ripe(512, 512, 12, Ripe::ALL, || false, no_allocation).is_none());
+        assert_eq!(pool.retry_growth_at, 0);
+
+        let (required, _, _) = pool.take(512, 512, 12, || Some(1)).unwrap();
+        let (prefetch, _, _) = pool.take_ripe(512, 512, 12, Ripe::ALL, || false, no_allocation).unwrap();
+        assert_eq!(prefetch.block, required.block);
+        assert_eq!(prefetch.start, required.start + required.len);
+    }
+
+    #[test]
+    fn reserved_and_resting_ranges_are_not_free_room() {
+        let mut pool = Pool::new(SPARE);
+        pool.add(1, 0);
+        assert_eq!(pool.free_bytes(), BLOCK);
+
+        let (piece, _, _) = pool.take(1 << 20, 65536, 0, || unreachable!()).unwrap();
+        assert_eq!(pool.free_bytes(), BLOCK - piece.len);
+        pool.give(piece, 0);
+        pool.reclaim(REST - 1, SPARE, false);
+        assert_eq!(pool.free_bytes(), BLOCK - piece.len);
+        pool.reclaim(REST, SPARE, false);
+        assert_eq!(pool.free_bytes(), BLOCK);
+        pool.reclaim(REST, 0, true);
+        assert_eq!(pool.free_bytes(), 0);
     }
 
     #[test]
@@ -917,7 +955,7 @@ mod tests {
             Some(made.get())
         };
         let at = |started, finished| Ripe { started, finished, ahead: 2 };
-        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
+        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, || true, make).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
         assert_eq!(made.get(), 2);
@@ -933,7 +971,7 @@ mod tests {
         assert_eq!(take(&mut pool, at(7, 4)), 4);
         assert_eq!(take(&mut pool, at(7, 5)), 4);
         // A whole block's worth too.
-        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), make).unwrap().1, 5);
+        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), || true, make).unwrap().1, 5);
         // Off: the first with room, whatever its age, none ahead.
         let n = made.get();
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);

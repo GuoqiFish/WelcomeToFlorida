@@ -141,37 +141,86 @@ unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
-/// The buffer a texture the host writes is copied through into the texture
-/// of a view the title placed in its memory in another format
-/// ([`alias`]): every level of every layer as each of the two formats lays
-/// it out for a copy (the same bytes: the texels are as wide), the written
-/// texture's layout first.
-struct Through {
+/// Footprints for a copy through a buffer, with the writer's format first.
+struct AliasBuffer {
     buffer: ID3D12Resource,
+    capacity: u64,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
 }
 
+enum AliasTransfer {
+    Direct,
+    Buffered(AliasBuffer),
+}
+
+struct AliasCopy {
+    copies: [u64; 2],
+    transfer: AliasTransfer,
+}
+
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
 
 // SAFETY: a device-local buffer only lists record copies with.
-unsafe impl Send for Through {}
+unsafe impl Send for AliasCopy {}
 // SAFETY: as above.
-unsafe impl Sync for Through {}
+unsafe impl Sync for AliasCopy {}
 
-/// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+/// The copy plans of [`alias`], by the placed view's texture.
+static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasCopy>>>> = Mutex::new(None);
+static DIRECT_LIGHT_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn alias_copy_is_direct(placed: This) -> bool {
+    let plans = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+    plans.as_ref()
+        .and_then(|map| map.get(&(placed as usize)))
+        .is_some_and(|plan| matches!(plan.transfer, AliasTransfer::Direct))
+}
+
+pub(crate) fn light_copy_stats(frames: f64) {
+    let copies = DIRECT_LIGHT_COPIES.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if copies != 0 {
+        tracing::info!(
+            copies,
+            copies_per_frame = copies as f64 / frames,
+            "packed light textures copied in one D3D12 CopyResource (VICTORY_DIRECT_LIGHT_COPY=1)"
+        );
+    }
+}
+
+fn direct_light_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DIRECT_LIGHT_COPY"))
+}
+
+/// D3D12 allows a bit-preserving CopyResource between these two formats
+/// with equal dimensions. Keep the sampled texture separate from the
+/// writer so a dispatch that binds both still sees the recorded snapshot.
+fn can_copy_light_directly(from: &D3D12_RESOURCE_DESC, to: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_UINT};
+
+    from.Format == DXGI_FORMAT_R32_UINT
+        && to.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+        && from.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && to.Dimension == from.Dimension
+        && (from.Width, from.Height, from.DepthOrArraySize, from.MipLevels)
+            == (to.Width, to.Height, to.DepthOrArraySize, to.MipLevels)
+        && from.SampleDesc.Count == 1
+        && to.SampleDesc.Count == 1
+        && from.SampleDesc.Quality == to.SampleDesc.Quality
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way). Recorded the first time
-/// the list reads the view
-/// and again whenever the list used `source` in another way since (wrote
+/// layer are copied as they are. The packed-light format pair can be copied
+/// directly with `VICTORY_DIRECT_LIGHT_COPY=1`. Other pairs use a buffer.
+/// Recorded the first time the list reads the view and again whenever it
+/// used `source` in another way since (wrote
 /// it, or read it itself). Leaves `placed` in the copy destination state,
 /// as [`upload`] does. False if the copy cannot be made: the caller fills
 /// the texture from title memory, as before.
@@ -181,100 +230,57 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(placed_copy), Some(source_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    let (to, from) = (&placed_copy.texture, &source_copy.texture);
+    let copies = [source_copy.serial, placed_copy.serial];
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
-            None => {
+            Some(through) if through.copies == copies => through.clone(),
+            previous => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                // Levels times layers (a volume's slices are one part).
-                let count = |d: &D3D12_RESOURCE_DESC| {
-                    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                        1
-                    } else {
-                        u32::from(d.DepthOrArraySize)
+                let transfer = if direct_light_copy()
+                    && source_copy.base == 0
+                    && placed_copy.base == 0
+                    && can_copy_light_directly(&of_from, &of_to)
+                {
+                    AliasTransfer::Direct
+                } else {
+                    let previous = previous.and_then(|copy| match &copy.transfer {
+                        AliasTransfer::Buffered(buffer) => Some(buffer),
+                        AliasTransfer::Direct => None,
+                    });
+                    let Some(buffer) = alias_buffer(host, &of_from, &of_to, previous) else {
+                        return false;
                     };
-                    u32::from(d.MipLevels) * layers
+                    AliasTransfer::Buffered(buffer)
                 };
-                let parts = count(&of_from);
-                if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
-                    return false;
-                }
-                let mut rows = [(); 2]
-                    .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
-                let mut bytes = [0u64; 2];
-                // SAFETY: plain queries; the out pointers are ours and
-                // hold `parts` layouts each.
-                unsafe {
-                    host.device.GetCopyableFootprints(
-                        &of_from,
-                        0,
-                        parts,
-                        0,
-                        Some(rows[0].as_mut_ptr()),
-                        None,
-                        None,
-                        Some(&mut bytes[0]),
-                    );
-                    host.device.GetCopyableFootprints(
-                        &of_to,
-                        0,
-                        parts,
-                        0,
-                        Some(rows[1].as_mut_ptr()),
-                        None,
-                        None,
-                        Some(&mut bytes[1]),
-                    );
-                }
-                let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
-                    let (fa, fb) = (a.Footprint, b.Footprint);
-                    a.Offset == b.Offset
-                        && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
-                            == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
-                });
-                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
-                    return false;
-                }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
-                };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
                     width = of_from.Width,
                     height = of_from.Height,
-                    parts,
+                    parts = alias_subresources(&of_from),
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
+                    direct = matches!(transfer, AliasTransfer::Direct),
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
-                let [of_written, of_read] = rows;
-                let through = Arc::new(Through {
-                    buffer,
-                    parts: of_written.into_iter().zip(of_read).collect(),
-                });
+                let through = Arc::new(AliasCopy { copies, transfer });
                 map.insert(placed as usize, through.clone());
                 through
             }
         }
     };
-    let first = list.first_use(placed as usize);
+    let changed_source = list.alias_source_changed(placed_copy.serial, source_copy.serial);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
@@ -289,53 +295,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
         before
     });
-    if !first && before.is_none() {
+    if !changed_source && before.is_none() {
         return true;
     }
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
-    let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: index as u32,
-        },
-    };
-    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
-    };
-    let (common, read, written) = (
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-    );
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
-    unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+    match &through.transfer {
+        AliasTransfer::Direct => {
+            // SAFETY: live, compatible textures in copy states on an open list.
+            unsafe { list.list.CopyResource(to, from) };
+            DIRECT_LIGHT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
-        }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+        AliasTransfer::Buffered(buffer) => copy_alias_through(list, from, to, buffer),
     }
-    list.keep(&through.buffer);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -345,6 +319,92 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::list::ensure_state(list, source, before);
     }
     true
+}
+
+fn alias_subresources(desc: &D3D12_RESOURCE_DESC) -> u32 {
+    let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize)
+    };
+    u32::from(desc.MipLevels) * layers
+}
+
+fn alias_buffer(
+    host: &crate::host::Host,
+    from: &D3D12_RESOURCE_DESC,
+    to: &D3D12_RESOURCE_DESC,
+    previous: Option<&AliasBuffer>,
+) -> Option<AliasBuffer> {
+    let parts = alias_subresources(from);
+    if parts == 0 || parts > ALIAS_PARTS || parts != alias_subresources(to) {
+        return None;
+    }
+    let mut rows = [(); 2]
+        .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+    let mut bytes = [0u64; 2];
+    for ((desc, rows), bytes) in [from, to].into_iter().zip(&mut rows).zip(&mut bytes) {
+        // SAFETY: the output has space for each subresource's footprint.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                desc, 0, parts, 0, Some(rows.as_mut_ptr()), None, None, Some(bytes),
+            );
+        }
+    }
+    let [of_written, of_read] = rows;
+    let alike = of_written.iter().zip(&of_read).all(|(a, b)| {
+        let (fa, fb) = (a.Footprint, b.Footprint);
+        a.Offset == b.Offset
+            && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
+                == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+    });
+    if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+        return None;
+    }
+    let (buffer, capacity) = if let Some(previous) = previous.filter(|p| p.capacity >= bytes[0]) {
+        (previous.buffer.clone(), previous.capacity)
+    } else {
+        let buffer = host.uav_buffer(bytes[0])?;
+        crate::host::name(&buffer, || {
+            format!("alias copy {}x{} f{} to f{}", from.Width, from.Height, from.Format.0, to.Format.0)
+        });
+        (buffer, bytes[0])
+    };
+    Some(AliasBuffer { buffer, capacity, parts: of_written.into_iter().zip(of_read).collect() })
+}
+
+fn copy_alias_through(list: &HostList, from: &ID3D12Resource, to: &ID3D12Resource, alias: &AliasBuffer) {
+    let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index as u32 },
+    };
+    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(&alias.buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *row },
+    };
+    let (common, read, written) = (
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    // SAFETY: live resources on an open list. The buffer holds all the
+    // footprints and rests in the common state between copies.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(&alias.buffer, common, written)]);
+        for (index, (of_written, _)) in alias.parts.iter().enumerate() {
+            list.list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+        }
+        list.list.ResourceBarrier(&[crate::host::transition(&alias.buffer, written, read)]);
+        for (index, (_, of_read)) in alias.parts.iter().enumerate() {
+            list.list.CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+        }
+        list.list.ResourceBarrier(&[crate::host::transition(&alias.buffer, read, common)]);
+    }
+    list.keep(&alias.buffer);
 }
 
 /// Whether a texture refresh that finds the runtime remapping title memory
@@ -1460,7 +1520,9 @@ impl Staging {
     /// ([`unchanged`]).
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        let submission = crate::host::submissions().0;
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) =
+            hash.map(|hash| crate::resource::HeldUpload { first: self.first, hash, submission });
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -1843,10 +1905,22 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
+    static PAGE_RECHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let page_recheck = *PAGE_RECHECK.get_or_init(|| {
+        std::env::var_os("VICTORY_TEXTURE_PAGE_RECHECK").is_some_and(|value| value == "1")
+    });
+    fingerprint_with_pages(at, len, page_recheck)
+}
+
+fn fingerprint_with_pages(at: u64, len: u64, page_recheck: bool) -> u64 {
     const WINDOW: usize = 16 << 10;
+    const STREAM_PAGE: usize = 64 << 10;
+    const SAMPLE: usize = 256;
+    const MAX_SAMPLES: usize = 32;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let at = at as usize;
     let len = len as usize;
     let mut print = 0u128;
     READ.with(|read| {
@@ -1854,7 +1928,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         read.resize(3 * WINDOW, 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            crate::host::copy_mapped(read.as_mut_ptr(), (at + from) as *const u8, bytes, false);
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
         if len <= 3 * WINDOW {
@@ -1863,6 +1937,22 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
             take(0, WINDOW);
             take((len / 2) & !0xfff, WINDOW);
             take(len - WINDOW, WINDOW);
+            if page_recheck {
+                // A backing page can be written without touching any of the
+                // three windows. Sample within each page the texture spans,
+                // using a fixed stride for very large textures.
+                let end = at + len;
+                let first_page = at / STREAM_PAGE;
+                let last_page = (end - 1) / STREAM_PAGE;
+                let stride = (last_page - first_page + 1).div_ceil(MAX_SAMPLES);
+                for page in (first_page..=last_page).step_by(stride) {
+                    let start = (page * STREAM_PAGE).max(at);
+                    let end = ((page + 1) * STREAM_PAGE).min(end);
+                    let bytes = SAMPLE.min(end - start);
+                    let middle = start + (end - start - bytes) / 2;
+                    take(middle - at, bytes);
+                }
+            }
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
@@ -1896,32 +1986,30 @@ fn staged_from(resource: This) -> u32 {
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
 /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
+    matching_upload(resource, first).is_some()
+}
+
+/// The submission of the matching upload. A descriptor can expose the
+/// levels after this submission completes, even if the current list is reset.
+pub(crate) fn matching_upload(resource: This, first: u32) -> Option<u64> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
-        return false;
+        return None;
     }
-    let Some(copy) = crate::resource::made_copy(resource) else {
-        return false;
-    };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
-    };
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
-        return false;
-    };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
-        return false;
-    };
+    let copy = crate::resource::made_copy(resource)?;
+    let held = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
     let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return false;
+    if held.first > crate::resource::read_from(layout, first).max(copy.base) {
+        return None;
     }
-    let size = layout.bytes_from(from) as usize;
+    let size = layout.bytes_from(held.first) as usize;
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
-            return false;
+            return None;
         }
-        digest(read) == held
+        (digest(read) == held.hash).then_some(held.submission)
     })
 }
 
@@ -2103,14 +2191,12 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     true
 }
 
-/// How many bytes of `[at, at + len)` are committed memory: all of a
-/// texture that is there, some of one streaming in (its smaller mips lie
-/// at the start of its memory, and their pages are mapped first), none of
-/// one not there. With neither the first nor the last page committed the
-/// answer is none without a look at the pages between (two queries for the
-/// slots whose texture is away, which are asked again and again).
+/// How many bytes of `[at, at + len)` are mapped for texture streaming.
+/// Physical views give their counts directly. If the first page is missing,
+/// walk the Windows regions so resident interior mips still count.
+/// Adapted from ProjectLeonida/mandy #3046 and TaynanGT/Vice-Tay af7a9ed.
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     if len == 0 {
         return 0;
     }
@@ -2125,10 +2211,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     {
         return there;
     }
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
-        return 0;
-    }
-    if !by_query() {
+    if !by_query() && committed(at, 1) {
         static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
             // By page, without the walk: whole pages, cut to the range.
@@ -2165,7 +2248,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         if n == 0 || next <= p {
             break;
         }
-        if info.State == MEM_COMMIT {
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 {
             there += (next - p) as u64;
         }
         p = next;
@@ -2316,6 +2399,27 @@ mod title_memory_tests {
         crate::inplace::views_gone(at, 4 * BLOCK);
         // SAFETY: our reservation, released whole.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn mapped_bytes_counts_readable_pages_between_uncommitted_ends() {
+        use windows_sys::Win32::System::Memory::*;
+        const PAGE: usize = 4096;
+        const LENGTH: usize = 6 * PAGE;
+
+        // SAFETY: the test owns this reservation. It only queries the guard
+        // and inaccessible pages and releases the entire reservation.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), LENGTH, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            for (index, protection) in [(1, PAGE_READWRITE), (2, PAGE_NOACCESS), (3, PAGE_READWRITE | PAGE_GUARD), (4, PAGE_READWRITE)] {
+                let page = base.add(index * PAGE).cast();
+                assert_eq!(VirtualAlloc(page, PAGE, MEM_COMMIT, protection), page);
+            }
+            let mapped = super::mapped_bytes(base, LENGTH);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+            assert_eq!(mapped, (2 * PAGE) as u64);
+        }
     }
 
     /// Title memory whose tail is reserved and not committed reads through
@@ -2614,6 +2718,140 @@ mod allocation_costs {
                 std::hint::black_box(super::fingerprint(at as u64, len as u64));
             }
             println!("{mb} MB: a fingerprint, {:.1} us", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
+        }
+    }
+
+    #[test]
+    fn texture_page_fingerprint_detects_a_late_write_through_an_alias() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE,
+            UnmapViewOfFile,
+        };
+
+        const PAGE: usize = 64 << 10;
+        const LENGTH: usize = 16 * PAGE;
+        // SAFETY: a private pagefile section with separate views of the same bytes.
+        let (read_view, write_view) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                LENGTH as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let read_view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, LENGTH);
+            let write_view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LENGTH);
+            assert_ne!(CloseHandle(section), 0);
+            assert!(!read_view.Value.is_null());
+            assert!(!write_view.Value.is_null());
+            (read_view, write_view)
+        };
+        let at = read_view.Value as u64;
+        let fingerprint =
+            |page_recheck| super::fingerprint_with_pages(at, LENGTH as u64, page_recheck);
+
+        let legacy = fingerprint(false);
+        let paged = fingerprint(true);
+        // SAFETY: the alias is writable for LENGTH bytes. Each write and read
+        // is performed in sequence on this thread while both views are mapped.
+        let write_at = |offset: usize, value: u8, len: usize| unsafe {
+            write_view.Value.cast::<u8>().add(offset).write_bytes(value, len);
+        };
+        write_at(5 * PAGE, 0xa5, PAGE);
+        let after_interior_write = (fingerprint(false), fingerprint(true));
+
+        write_at(5 * PAGE, 0, PAGE);
+        let after_clear = fingerprint(true);
+        write_at(LENGTH - 1, 42, 1);
+        let after_tail_write = (fingerprint(false), fingerprint(true));
+        // SAFETY: the test still owns both mappings and makes no further reads.
+        unsafe {
+            assert_ne!(UnmapViewOfFile(write_view), 0);
+            assert_ne!(UnmapViewOfFile(read_view), 0);
+        }
+        assert_eq!(legacy, after_interior_write.0);
+        assert_ne!(paged, after_interior_write.1);
+        assert_eq!(paged, after_clear);
+        assert_ne!(legacy, after_tail_write.0);
+        assert_ne!(paged, after_tail_write.1);
+    }
+
+    #[test]
+    fn texture_page_fingerprint_samples_late_pages_after_the_first_32() {
+        const PAGE: usize = 64 << 10;
+        const LENGTH: usize = 128 * PAGE;
+        let mut texture = vec![0u8; LENGTH + PAGE];
+        let base = texture.as_ptr() as usize;
+        let offset = (PAGE - base % PAGE) % PAGE;
+        let texture = &mut texture[offset..offset + LENGTH];
+        let at = texture.as_ptr() as u64;
+        let fingerprint =
+            |page_recheck| super::fingerprint_with_pages(at, LENGTH as u64, page_recheck);
+
+        let legacy = fingerprint(false);
+        let paged = fingerprint(true);
+        texture[124 * PAGE..125 * PAGE].fill(0xa5);
+
+        assert_eq!(legacy, fingerprint(false));
+        assert_ne!(paged, fingerprint(true));
+    }
+
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn texture_page_fingerprint_costs() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        const ROUNDS: usize = 5;
+        const WARMUP: usize = 20;
+        const ITERATIONS: usize = 2_000;
+        for mb in [1usize, 4, 16] {
+            let len = mb << 20;
+            // SAFETY: memory owned by this test, committed, and touched.
+            let at = unsafe {
+                let at = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                assert!(!at.is_null());
+                std::ptr::write_bytes(at.cast::<u8>(), 1, len);
+                at as usize
+            };
+            let mut micros = [[0.0; ROUNDS]; 2];
+            for round in 0..ROUNDS {
+                // Alternate which variant runs first on the same allocation.
+                for variant in [round % 2, (round + 1) % 2] {
+                    let page_recheck = variant == 1;
+                    for _ in 0..WARMUP {
+                        std::hint::black_box(super::fingerprint_with_pages(
+                            at as u64,
+                            len as u64,
+                            page_recheck,
+                        ));
+                    }
+                    let began = std::time::Instant::now();
+                    for _ in 0..ITERATIONS {
+                        std::hint::black_box(super::fingerprint_with_pages(
+                            at as u64,
+                            len as u64,
+                            page_recheck,
+                        ));
+                    }
+                    micros[variant][round] = began.elapsed().as_secs_f64() * 1e6 / ITERATIONS as f64;
+                }
+            }
+            for (page_recheck, mut samples) in [(false, micros[0]), (true, micros[1])] {
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "{mb} MiB, page recheck {page_recheck}: {:.2} us median ({:.2}–{:.2} us, {ROUNDS} rounds)",
+                    samples[ROUNDS / 2],
+                    samples[0],
+                    samples[ROUNDS - 1],
+                );
+            }
+            // SAFETY: release the exact reservation returned by VirtualAlloc.
+            assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
         }
     }
 

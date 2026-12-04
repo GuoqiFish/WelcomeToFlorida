@@ -54,6 +54,8 @@ pub(crate) struct Host {
     messages: Option<ID3D12InfoQueue>,
     next_rtv: AtomicU32,
     presenter: Mutex<Option<Presenter>>,
+    /// Optional display evidence survives replacement of the swap chain.
+    frame_trace: OnceLock<Option<Mutex<frame_trace::FrameTrace>>>,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
@@ -988,6 +990,18 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(adapter) = &adapter
+            && let Ok(desc) = adapter.GetDesc1()
+        {
+            let end = desc.Description.iter().position(|&word| word == 0).unwrap_or(desc.Description.len());
+            let label = String::from_utf16_lossy(&desc.Description[..end]);
+            tracing::info!(
+                adapter = %label,
+                vendor = format_args!("{:#06x}", desc.VendorId),
+                device = format_args!("{:#06x}", desc.DeviceId),
+                "host D3D12 adapter"
+            );
+        }
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -1003,6 +1017,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
+            frame_trace: OnceLock::new(),
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
@@ -1208,6 +1223,69 @@ mod tests {
                 assert_eq!(out[27..N - 27], expected[27..N - 27]);
                 assert!(out[..27].iter().chain(&out[N - 27..]).all(|&v| v == 0xee));
             }
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn sparse_title_copy_preserves_committed_destination_pages() {
+        use windows_sys::Win32::System::Memory::*;
+        const PAGE: usize = 4 << 10;
+        const BLOCK: usize = 64 << 10;
+        const SIZE: usize = 3 * BLOCK;
+        const EDGE: usize = 23;
+        const PAGES: [usize; 4] = [0, 2 * PAGE, 2 * BLOCK, SIZE - PAGE];
+        let source: Vec<u8> = (0..SIZE).map(|at| (at % 251) as u8).collect();
+
+        // SAFETY: a private reservation. Only the four committed pages
+        // are inspected, and the copy is confined to the reservation.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            for offset in PAGES {
+                let page = base.add(offset);
+                assert_eq!(VirtualAlloc(page.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), page.cast());
+                page.write_bytes(0xe5, PAGE);
+            }
+
+            super::copy_mapped(base.add(EDGE), source.as_ptr().add(EDGE), SIZE - 2 * EDGE, true);
+
+            for offset in PAGES {
+                let page = std::slice::from_raw_parts(base.add(offset), PAGE);
+                let start = if offset == 0 { EDGE } else { 0 };
+                let end = if offset + PAGE == SIZE { PAGE - EDGE } else { PAGE };
+                assert_eq!(&page[start..end], &source[offset + start..offset + end], "page {offset:#x}");
+                assert!(page[..start].iter().chain(&page[end..]).all(|&byte| byte == 0xe5));
+            }
+
+            // The source can have holes too. Later committed destination
+            // pages receive zero for the missing source bytes.
+            let sparse = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!sparse.is_null());
+            assert_eq!(VirtualAlloc(sparse.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), sparse.cast());
+            sparse.write_bytes(0x48, PAGE);
+            let at = base.add(2 * BLOCK);
+            assert_eq!(VirtualAlloc(at.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), at.add(PAGE).cast());
+            at.write_bytes(0xe5, 2 * PAGE);
+            super::copy_mapped(at.add(EDGE), sparse.add(EDGE), 2 * PAGE - 2 * EDGE, true);
+            let copied = std::slice::from_raw_parts(at, 2 * PAGE);
+            assert!(copied[..EDGE].iter().all(|&byte| byte == 0xe5));
+            assert!(copied[EDGE..PAGE].iter().all(|&byte| byte == 0x48));
+            assert!(copied[PAGE..2 * PAGE - EDGE].iter().all(|&byte| byte == 0));
+            assert!(copied[2 * PAGE - EDGE..].iter().all(|&byte| byte == 0xe5));
+            assert_ne!(VirtualFree(sparse.cast(), 0, MEM_RELEASE), 0);
+
+            use crate::watch::test_books::{IN_BOOKS, books};
+            books();
+            let virtual_source = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!virtual_source.is_null());
+            let view = (virtual_source as usize, SIZE, source.as_ptr() as usize);
+            IN_BOOKS.lock().unwrap().push(view);
+            super::copy_mapped(base.add(EDGE), virtual_source.add(EDGE), SIZE - 2 * EDGE, true);
+            IN_BOOKS.lock().unwrap().retain(|item| *item != view);
+            let from_book = std::slice::from_raw_parts(base.add(2 * BLOCK), 2 * PAGE);
+            assert_eq!(from_book, &source[2 * BLOCK..2 * BLOCK + 2 * PAGE]);
+            assert_ne!(VirtualFree(virtual_source.cast(), 0, MEM_RELEASE), 0);
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
@@ -2416,6 +2494,8 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// The last source copy recorded for each placed host texture, by serial.
+    alias_sources: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2429,6 +2509,12 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    #[cfg(feature = "diagnostics")]
+    colour_backs: Vec<crate::capture::ColourBack>,
+    #[cfg(feature = "diagnostics")]
+    tile_draw_backs: Vec<crate::capture::TileDrawBack>,
+    #[cfg(feature = "diagnostics")]
+    gbuffer_writer: Option<(usize, &'static std::path::Path, u64, u32)>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -3866,6 +3952,7 @@ pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
 mod font;
+mod frame_trace;
 mod menu;
 pub use menu::is_menu_renderer_setting;
 mod panel;
@@ -4031,6 +4118,14 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    for back in &list.deferred().colour_backs {
+        back.save();
+    }
+    #[cfg(feature = "diagnostics")]
+    for back in &list.deferred().tile_draw_backs {
+        back.save();
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -6498,8 +6593,19 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
+        #[cfg(feature = "diagnostics")]
+        {
+            let writer = self.deferred().gbuffer_writer.take();
+            if let Some((resource, folder, frame, index)) = writer {
+                self.capture_scene_colour(
+                    resource as crate::object::This, folder, frame, &format!("gbuffer-list-{index}-{self:p}-after"),
+                );
+            }
+        }
         self.twins_to_depth();
         self.textures_back();
+        #[cfg(feature = "diagnostics")]
+        self.test_target_srv_state();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
@@ -6774,6 +6880,37 @@ impl HostList {
         }
     }
 
+    /// Isolate a missing transition on the producer of a bindless texture.
+    /// The control records the same state without changing the list.
+    #[cfg(feature = "diagnostics")]
+    fn test_target_srv_state(&self) {
+        let frame = crate::queue::presented() + 1;
+        let Some((shape, fix)) = crate::capture::target_state_probe(frame) else { return };
+        let copies: Vec<_> = self.states.lock().unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(|(first, last, copy)| {
+                // SAFETY: the list holds the live texture.
+                let d = unsafe { copy.texture.GetDesc() };
+                ((d.Width, d.Height, d.Format.0) == shape
+                    && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.MipLevels == 1 && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
+                    && !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+                    .then(|| (*first, *last, copy.clone()))
+            })
+            .collect();
+        let srv = (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).0 as u32;
+        for (first, last, copy) in copies {
+            let changed = fix && last == D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32;
+            tracing::info!(
+                frame, list = ?std::ptr::from_ref(self), texture = ?copy.texture.as_raw(), first, last,
+                changed, "selected target at host list close"
+            );
+            if changed {
+                self.settle(&copy, srv);
+            }
+        }
+    }
+
     /// A use of title texture `resource` about to be recorded, if it is a
     /// depth texture with a colour twin (false if it is not): of the twin
     /// (`colour`: unordered access) or of the depth texture (depth target,
@@ -6936,9 +7073,19 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
-        if !crate::texback::wanted(resource) {
-            return;
+        if crate::texback::wanted(resource) {
+            self.queue_texture_back(resource);
         }
+    }
+
+    /// Registers a linear color target written by a draw, clear, copy or resolve.
+    pub(crate) fn linear_target_written(&self, resource: crate::object::This) {
+        if crate::texback::linear_targets() && crate::resource::linear_color_target(resource) {
+            self.queue_texture_back(resource);
+        }
+    }
+
+    fn queue_texture_back(&self, resource: crate::object::This) {
         let mut deferred = self.deferred();
         if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize)
             && let Some(target) = crate::texback::Target::new(resource)
@@ -7618,6 +7765,80 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn capture_dlss_colour(
+        &self, texture: &ID3D12Resource, state: u32, folder: &std::path::Path, id: u64, stage: &str,
+    ) {
+        let Some(host) = host() else { return };
+        if let Some(back) = crate::capture::ColourBack::record(
+            host, &self.list, texture, state, folder, id, stage, true,
+        ) {
+            self.keep(texture);
+            self.deferred().colour_backs.push(back);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn capture_buffer_words(&self, view: &crate::descriptor::View, path: std::path::PathBuf) {
+        let Some(host) = host() else { return };
+        let Some((shadow, address, bytes)) = crate::descriptor::host::buffer_copy(view) else { return };
+        if bytes >= 16
+            && let Some(back) = crate::capture::ColourBack::record_buffer_words(host, &self.list, &shadow, address, path)
+        {
+            self.keep(&shadow.buffer);
+            self.deferred().colour_backs.push(back);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn capture_scene_colour(
+        &self, resource: crate::object::This, folder: &std::path::Path, frame: u64, stage: &str,
+    ) {
+        let Some(host) = host() else { return };
+        let Some(copy) = crate::resource::made_copy(resource) else { return };
+        let state = self.states.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&(std::sync::Arc::as_ptr(&copy) as usize))
+            .map(|(_, state, _)| *state);
+        if stage.starts_with("phone-video-material-") {
+            let submitted = copy.state.load(Ordering::Relaxed);
+            tracing::info!(frame, stage, resource = ?resource, texture = ?copy.texture.as_raw(),
+                state, submitted, "phone material source at recording");
+        }
+        if let Some(state) = state
+            && let Some(back) = crate::capture::ColourBack::record(
+                host, &self.list, &copy.texture, state, folder, frame, stage, false,
+            )
+        {
+            self.deferred().colour_backs.push(back);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn finish_tile_draw(&self, back: crate::capture::TileDrawBack) {
+        back.end(&self.list);
+        self.deferred().tile_draw_backs.push(back);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_gbuffer_writer(&self, resource: crate::object::This) {
+        let frame = crate::queue::presented() + 1;
+        if !crate::capture::trace_gbuffer_writers(frame) {
+            return;
+        }
+        if self.deferred().gbuffer_writer.is_some() {
+            return;
+        }
+        let Some(copy) = crate::resource::made_copy(resource) else { return };
+        // SAFETY: the copy holds the texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        if (desc.Width, desc.Height) != (1280, 720) || !matches!(desc.Format.0, 27..=29) {
+            return;
+        }
+        let Some((folder, index)) = crate::capture::claim_gbuffer_writer() else { return };
+        self.deferred().gbuffer_writer = Some((resource as usize, folder, frame, index));
+        self.capture_scene_colour(resource, folder, frame, &format!("gbuffer-list-{index}-{self:p}-before"));
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
@@ -7649,6 +7870,11 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Records the alias source independently of any title-memory upload.
+    pub(crate) fn alias_source_changed(&self, placed: u64, source: u64) -> bool {
+        self.deferred().alias_sources.insert(placed, source) != Some(source)
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
@@ -7721,6 +7947,7 @@ impl HostList {
 
     /// Record a write to the host copy held by this list's GPU commands.
     pub(crate) fn note_texture_write(&self, resource: crate::object::This, texture: &ID3D12Resource) {
+        self.linear_target_written(resource);
         const TARGET_DEPTH_UNORDERED: u32 = 0x7;
         if let Some(copy) = crate::resource::made_copy(resource)
             && copy.flags() & TARGET_DEPTH_UNORDERED == 0
@@ -8051,6 +8278,7 @@ impl Split {
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
+    crate::watch::log_join_gap();
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -8872,8 +9100,8 @@ impl Batch {
 
 /// Copies title memory at submission. The ranges were checked against their
 /// resources when recorded, but the title may since have unmapped pages of
-/// them (tiled memory, page mappings), which read as zeros here; a title
-/// destination (`title_dst`) that is not all mapped is left alone.
+/// them (tiled memory, page mappings), which read as zeros here. Holes
+/// in a title destination (`title_dst`) are left alone.
 ///
 /// The source is read through the kernel (`ReadProcessMemory`), which
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
@@ -8893,19 +9121,14 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
-    // A title destination that is not all mapped is left alone. Asking
-    // Windows first (`VirtualQuery`) walks the page tables to the end of
-    // the destination's region: in the title's big blocks that is
-    // milliseconds a copy, and it was a seventh of the submitting thread's
-    // time in gameplay (run 60: 71 of 500 looks). The kernel's copy below
-    // says the same when it fails, so the question is only asked then.
-    // `VICTORY_COPY_ASK=1` asks first, as before.
+    // Asking Windows about the destination first walks its page tables to
+    // the end of the region. This cost milliseconds a copy in the title's
+    // big blocks (71 of 500 samples of the submitting thread in run 60).
+    // Try the full copy first unless VICTORY_COPY_ASK=1.
     static ASK: OnceLock<bool> = OnceLock::new();
     let ask_first = title_dst
         && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
-    if ask_first && !crate::texture::committed(dst, len) {
-        return;
-    }
+    let known_hole = ask_first && !crate::texture::committed(dst, len);
     if title_dst {
         // The kernel writes the destination: it must not be guarded, and it
         // must be a mapping of the host's.
@@ -8917,30 +9140,74 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let since = crate::watch::changes();
     // (A title destination that is away only while the runtime changes a
     // mapping beside it is written when that is done.)
-    let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
+    let read_whole = || {
+        if title_dst && crate::watch::soft().is_some() {
+            // The software view reader writes to its destination directly.
+            // Only the checked copy may target title memory here.
+            read_plain(src, dst, len)
+        } else {
+            read(src, dst, len)
+        }
+    };
+    let whole = !known_hole
+        && (read_whole() || title_dst && crate::watch::again_after_change(since, read_whole));
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
         return;
     }
-    // The copy failed: a source page is not there, or the destination is
-    // not all mapped. Then the destination stays as it is (the kernel may
-    // have written its first pages).
-    if title_dst && !ask_first && !crate::texture::committed(dst, len) {
-        crate::watch::lost("a copy of the title's", dst as usize, len);
-        return;
-    }
+    // A failed bulk copy may already have written the first pages. Retry
+    // the mapped pieces, including the islands after a destination hole.
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
-    if !title_dst && len >= 64 << 10 {
+    if title_dst {
+        copy_mapped_destination(dst, src, len);
+    } else if len >= 64 << 10 {
         read_sparse(src, dst, len);
     } else {
         read_pieces(src, dst, len);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// Keep the writable islands of a title destination, even inside a
+/// partly mapped 64 KiB page group. The source advances across holes.
+fn copy_mapped_destination(dst: *mut u8, src: *const u8, len: usize) {
+    let start = dst as usize;
+    const GROUP: usize = 64 << 10;
+    let mut scratch = vec![0; len.min(GROUP)];
+    let mut copy = |at: usize, bytes: usize| {
+        let to = at as *mut u8;
+        if !crate::texture::committed(to, bytes) {
+            return false;
+        }
+        // A source view kept only in the books writes directly to its
+        // destination. Read it into host memory because the title can remap
+        // the destination between the query and the copy.
+        let from = src.wrapping_add(at - start);
+        let scratch = &mut scratch[..bytes];
+        if !read_into(from, scratch) {
+            read_there(from, scratch);
+        }
+        write_mapped(to, scratch.as_ptr(), bytes);
+        true
+    };
+    let mut missing = None;
+    for_pieces(start, len, GROUP, |at, bytes| {
+        if !copy(at, bytes) {
+            for_pieces(at, bytes, 4 << 10, |page, bytes| {
+                if !copy(page, bytes) && missing.is_none() {
+                    missing = Some((page, bytes));
+                }
+            });
+        }
+    });
+    if let Some((page, bytes)) = missing {
+        crate::watch::lost("an unmapped page of a title copy", page, bytes);
+    }
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
@@ -9462,6 +9729,8 @@ impl Meter {
         crate::indirect::merge::line(frames);
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
+        crate::descriptor::host::dynamic_pressure_line();
+        crate::texture::light_copy_stats(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
@@ -10115,8 +10384,13 @@ impl Host {
             };
             p.panel.draw(self, copy, &back, (width, height), format);
             p.menu.draw(self, copy, &back, (width, height), format);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
+            let mut frame_trace = self.frame_trace
+                .get_or_init(|| frame_trace::FrameTrace::open().map(Mutex::new))
+                .as_ref()
+                .map(|trace| trace.lock().unwrap_or_else(|e| e.into_inner()));
+            let stamped = frame_trace.as_mut().is_some_and(|trace| {
+                trace.stamp(copy, &back, format, (width, height))
+            });
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
@@ -10170,9 +10444,14 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let _ = p.show(frame);
+            let before = frame_trace.as_ref().map(|_| frame_trace::qpc());
+            let result = p.show(frame);
+            let times = before.map(|before| (before, frame_trace::qpc()));
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
+            if let (Some(trace), Some((before, after))) = (&mut frame_trace, times) {
+                trace.present(frame, before, after, result, p.hwnd, (width, height), stamped);
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
@@ -10191,6 +10470,12 @@ impl Host {
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(Some(trace)) = self.frame_trace.get() {
+            let mut trace = trace.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = trace.flush() {
+                tracing::warn!(%error, "could not flush the display trace");
+            }
+        }
     }
 
     fn presenter(

@@ -292,6 +292,11 @@ static FG_OFF: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
 static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn evaluations_for_display_trace() -> u64 {
+    EVALUATED_ALL.load(Relaxed)
+}
+
 /// Presents with frame generation on, and frames it showed, in all.
 static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
@@ -954,10 +959,25 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
+    #[cfg(feature = "diagnostics")]
+    let colour_probe = crate::capture::claim_dlss_colour();
+    #[cfg(feature = "diagnostics")]
+    if let Some(folder) = colour_probe
+        && let Some((texture, state)) = &textures[COLOUR]
+    {
+        host.capture_dlss_colour(texture, *state, folder, id, "input");
+    }
     let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    #[cfg(feature = "diagnostics")]
+    if let Some(folder) = colour_probe
+        && let Some((texture, state)) = &textures[OUTPUT]
+    {
+        host.capture_dlss_colour(texture, *state, folder, id, "output");
+        tracing::info!(id, next_present = crate::queue::presented() + 1, pre_exposure = up.pre_exposure, "sampled DLSS colour before and after evaluation");
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;

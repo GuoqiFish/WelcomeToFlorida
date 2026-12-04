@@ -46,6 +46,8 @@ const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
+const FORMAT_UNKNOWN: u32 = 0;
+const FORMAT_R8_UNORM: u32 = 61;
 
 /// The mode the console's library picks for a description: linear for 1D,
 /// the XOR render and depth modes for targets, else 4 KiB standard
@@ -109,7 +111,15 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
-    let Some(texture) = texture(&desc) else {
+    // A formatless layout query still needs a computer for the tile count.
+    // The title calls its tiling slot even when creation reports failure.
+    // Adapted from Darner 7778ff29.
+    let layout_desc = if desc.format == FORMAT_UNKNOWN {
+        ResourceDesc { format: FORMAT_R8_UNORM, ..desc }
+    } else {
+        desc
+    };
+    let Some(texture) = texture(&layout_desc) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
     };
@@ -773,9 +783,29 @@ mod tests {
     }
 
     #[test]
+    fn formatless_texture_supports_the_tiling_query() {
+        let mut d = desc(1, 1, 0, FORMAT_UNKNOWN, 0x10a);
+        d.dimension = TEXTURE_1D;
+        d.flags = 0x30_0000;
+        let c = create(&d);
+        type Tiling = extern "system" fn(
+            This, *mut u32, *mut PackedMips, *mut [u32; 3], *mut u32, u32, *mut SubresourceTiling,
+        ) -> HRESULT;
+        let tile_count: Tiling = slot(c, 10);
+        let mut tiles = 0;
+        let result = tile_count(
+            c, &mut tiles, std::ptr::null_mut(), std::ptr::null_mut(),
+            std::ptr::null_mut(), 0, std::ptr::null_mut(),
+        );
+        assert_eq!(result, S_OK);
+        assert_eq!(tiles, 1);
+        assert_eq!(release(c), 0);
+    }
+
+    #[test]
     fn bad_descriptions_fail() {
         let mut c = std::ptr::null_mut();
-        let bad = desc(256, 256, 1, 0, 0x10a);
+        let bad = desc(256, 256, 1, u32::MAX, 0x10a);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);

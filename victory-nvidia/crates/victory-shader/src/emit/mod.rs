@@ -937,11 +937,12 @@ fn emit_program(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
+    // Preserve the title's declared modes for mesh outputs as well as
+    // vertex outputs (DexNom/VIctory 5f4c3df4; VIctory-NVIDIA #1979).
+    if matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
-        vertex_output_interpolation(psv.data, &mut outputs)?;
+        output_interpolation(psv.data, &mut outputs)?;
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1044,15 +1045,15 @@ fn emit_program(
     Ok((shader, wave_size))
 }
 
-/// The title's vertex output interpolation lives in PSV0. A float packed
+/// The title's vertex and mesh output interpolation lives in PSV0. A float packed
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
-fn vertex_output_interpolation(
+fn output_interpolation(
     mut data: &[u8],
     outputs: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
-        ShaderError::Malformed("truncated vertex pipeline validation data");
+        ShaderError::Malformed("truncated output pipeline validation data");
     fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
         let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
         *data = tail;
@@ -1065,7 +1066,7 @@ fn vertex_output_interpolation(
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    if info.len() < 36 || !matches!(info[24], 1 | 13) || info[29] == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -1089,7 +1090,7 @@ fn vertex_output_interpolation(
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            return Err(ShaderError::Malformed("invalid output interpolation"));
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);

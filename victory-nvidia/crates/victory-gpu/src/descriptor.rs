@@ -11,6 +11,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
+mod dynamic_slots;
+#[cfg(windows)]
 pub(crate) mod host;
 
 thread_local! {
@@ -846,16 +848,29 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that host heap instance (`id`) still exists.
+/// Gives back one list's dynamic slots and retires the detached resource
+/// references together. A range still belongs to the host heap that took it.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+pub(crate) fn release_dynamic(ranges: &mut Vec<(usize, u64, u32, u32)>) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut retired = Vec::new();
     {
-        host.release(id, first, n);
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for batch in ranges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (heap, id, _, _) = batch[0];
+            if heaps.iter().any(|&(_, _, h)| h == heap)
+                // SAFETY: registered heaps are live (removed when dropped).
+                && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+            {
+                host.release_batch(id, batch.iter().map(|&(_, _, first, n)| (first, n)), &mut retired);
+            }
+        }
+    }
+    ranges.clear();
+    if !retired.is_empty() {
+        crate::host::retire(retired);
     }
 }
 
@@ -872,6 +887,20 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         .filter_map(|heap| heap.host.get()?.as_ref())
         .max_by_key(|host| host.count())?;
     Some(f(host))
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn dump_target_slots(
+    resource: usize,
+    address: u64,
+    bytes: u64,
+    frame: u64,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<String> {
+    with_heap(lent_heap()?, |heap| {
+        let host = heap.host.get()?.as_ref()?;
+        Some(host.describe_target_slots(heap, resource, address, bytes, frame, texture))
+    })?
 }
 
 /// Makes dynamic slot `index` of the host heap behind the title heap at
@@ -1415,12 +1444,14 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
-        // Makes it, and notes it made.
-        let _ = crate::resource::host_copy(resource as This);
-    } else if !crate::resource::host_waits(resource as This) {
-        // Made by another thread since the slot was looked at: that making
-        // may have been taken by `make_waiting` before this slot was noted.
+    let ready = if many || crate::resource::allocate_with_view(resource as This) {
+        crate::resource::host_copy(resource as This).is_some()
+    } else {
+        !crate::resource::host_waits(resource as This)
+    };
+    if ready {
+        // A concurrent creation may have been taken by `make_waiting`
+        // before this particular slot joined the waiting list.
         texture_made(resource);
     }
 }
@@ -1966,6 +1997,44 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn small_bindless_uav_textures_are_published_before_the_first_submission() {
+        let null = std::ptr::null();
+        let page_table = crate::resource::test_unordered_texture(256, 256, 6);
+        let large = crate::resource::test_unordered_texture(1024, 1024, 1);
+        assert!(crate::resource::host_waits(page_table));
+        assert!(crate::resource::host_waits(large));
+
+        let mut title_heap = null;
+        assert_eq!(
+            create(
+                HeapDesc { kind: 0, count: 64, flags: SHADER_VISIBLE, nodes: 1 },
+                Placement { address: 0, size: 0 },
+                &mut title_heap,
+            ),
+            S_OK,
+        );
+        let heap = heap(title_heap);
+        let host_heap = heap.host().expect("host descriptor heap");
+        create_uav(null, page_table, null, null.cast(), heap.start);
+        create_srv(null, page_table, null.cast(), heap.start + 32);
+        create_uav(null, large, null, null.cast(), heap.start + 64);
+        // The first dispatch can find both descriptors only by their heap
+        // indices. Publish descriptors without a draw or a named binding.
+        make_waiting();
+        let page_table_made = crate::resource::made_copy(page_table).is_some();
+        let slots_published = host_heap.made(0) && host_heap.made(1);
+        let large_still_lazy = crate::resource::host_waits(large) && !host_heap.made(2);
+
+        for object in [title_heap, page_table, large] {
+            slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
+        }
+        assert!(page_table_made, "the first bindless shader would see no texture");
+        assert!(slots_published);
+        assert!(large_still_lazy);
     }
 
     #[test]

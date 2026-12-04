@@ -420,7 +420,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packed_vertex_outputs_preserve_name_order_and_declared_interpolation() {
+    fn packed_outputs_preserve_name_order_and_declared_interpolation() {
         let integer = SigElement {
             name: "TEXCOORD".into(),
             index: 1,
@@ -454,23 +454,24 @@ mod tests {
         assert_eq!(recovered[0].name, "TEXCOORD");
         assert_eq!(recovered[1].name, "COLOR");
         // PSV records can be in a different order again.
-        let psv = psv(&Psv {
-            stage: 1,
-            flag: false,
-            inputs: &[],
-            outputs: &[outputs[2].clone(), outputs[1].clone(), outputs[0].clone()],
-            prims: &[],
-            mesh: None,
-            geometry: None,
-            bindings: &[],
-            threads: [0; 3],
-            wave_size: None,
-        });
-        recovered[1].interp = 2;
-        super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
-        assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
-        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
-            .is_err());
+        for stage in [1, 13] {
+            let psv = psv(&Psv {
+                stage,
+                flag: false,
+                inputs: &[],
+                outputs: &[outputs[2].clone(), outputs[1].clone(), outputs[0].clone()],
+                prims: &[],
+                mesh: None,
+                geometry: None,
+                bindings: &[],
+                threads: [0; 3],
+                wave_size: None,
+            });
+            recovered[1].interp = 2;
+            super::super::output_interpolation(&psv, &mut recovered).unwrap();
+            assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
+            assert!(super::super::output_interpolation(&psv[..psv.len() - 1], &mut recovered).is_err());
+        }
     }
 
     #[test]

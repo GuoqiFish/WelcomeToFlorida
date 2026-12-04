@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
@@ -14,6 +15,307 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
     FOLDER
         .get_or_init(|| std::env::var_os("VICTORY_CAPTURE").map(PathBuf::from))
         .as_ref()
+}
+
+/// Arms one colour pair in a diagnostic run. The caller writes the trigger
+/// once the foreground preview reaches the shot being investigated.
+pub(crate) fn claim_dlss_colour() -> Option<&'static PathBuf> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    let folder = FOLDER.get_or_init(|| {
+        std::env::var_os("VICTORY_DLSS_COLOUR_PROBE").filter(|path| !path.is_empty()).map(PathBuf::from)
+    }).as_ref()?;
+    if CLAIMED.load(Relaxed) || std::fs::remove_file(folder.join("dlss-colour.trigger")).is_err() {
+        return None;
+    }
+    (!CLAIMED.swap(true, Relaxed)).then_some(folder)
+}
+
+/// A tightly packed colour crop or buffer sample to save when the host list lands.
+pub(crate) struct ColourBack {
+    buffer: ID3D12Resource,
+    path: PathBuf,
+    row_bytes: usize,
+    pitch: usize,
+    rows: usize,
+    stamp: Option<ColourStamp>,
+}
+
+struct ColourStamp {
+    queries: ID3D12QueryHeap,
+    frequency: u64,
+    texture: usize,
+    list: usize,
+}
+
+impl ColourBack {
+    pub(crate) fn record_buffer_words(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        path: PathBuf,
+    ) -> Option<Self> {
+        const BYTES: usize = size_of::<[u32; 4]>();
+        let offset = shadow.offset(address);
+        if offset.checked_add(BYTES as u64)? > shadow.width() {
+            return None;
+        }
+        let buffer = host.read_back_buffer(BYTES as u64)?;
+        // SAFETY: the caller keeps the shadow SRV through execution. As with
+        // the scale in TileDrawBack, its promoted read states permit this copy.
+        unsafe { list.CopyBufferRegion(&buffer, 0, &shadow.buffer, offset, BYTES as u64) };
+        Some(Self { buffer, path, row_bytes: BYTES, pitch: BYTES, rows: 1, stamp: None })
+    }
+
+    pub(crate) fn record(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        texture: &ID3D12Resource,
+        state: u32,
+        folder: &std::path::Path,
+        id: u64,
+        stage: &str,
+        dlss: bool,
+    ) -> Option<Self> {
+        // SAFETY: the caller holds a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        let exposure = !dlss && stage.starts_with("exposure-");
+        let exposure_curve = exposure
+            && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D
+            && desc.Format == DXGI_FORMAT_R32_FLOAT
+            && (desc.Width, desc.Height) == (4096, 1);
+        let exposure_value = exposure
+            && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT
+            && (desc.Width, desc.Height) == (1, 1);
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && !exposure_curve)
+            || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1
+        {
+            tracing::info!(id, stage, ?desc, "colour probe skipped incompatible texture");
+            return None;
+        }
+        let tile_mask = !dlss && desc.Format == DXGI_FORMAT_R32_UINT
+            && desc.Width <= 128 && desc.Height <= 128;
+        let phone_video = !dlss && stage.starts_with("phone-video-")
+            && matches!((desc.Width, desc.Height), (736, 1280) | (368, 640) | (1, 1));
+        let whole_texture = tile_mask || phone_video || exposure_curve || exposure_value;
+        if !whole_texture && !matches!((desc.Width, desc.Height), (1280, 720) | (1920, 1080)) {
+            return None;
+        }
+        let (pixel_bytes, encoding) = match desc.Format {
+            DXGI_FORMAT_R16G16B16A16_FLOAT => (8, "rgba16f"),
+            DXGI_FORMAT_R16G16_FLOAT if !dlss && stage.starts_with("phone-sample-uv-") => (4, "rg16f"),
+            DXGI_FORMAT_R32G32B32A32_FLOAT if (phone_video || exposure_value) && (desc.Width, desc.Height) == (1, 1) => (16, "rgba32f"),
+            DXGI_FORMAT_R32_FLOAT if exposure_curve => (4, "r32f"),
+            DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                if !dlss => (4, "rgba8"),
+            DXGI_FORMAT_R32_UINT if tile_mask => (4, "r32u"),
+            DXGI_FORMAT_R8_UNORM if phone_video => (1, "r8"),
+            _ => return None,
+        };
+        let full = desc.Width as u32;
+        // Read the small mask whole and keep colour crops around the phone.
+        let (left, top, right, bottom) = if whole_texture {
+            (0, 0, full, desc.Height)
+        } else {
+            (full * 47 / 100, desc.Height * 24 / 100, full * 76 / 100, desc.Height * 73 / 100)
+        };
+        let width = right - left;
+        let height = bottom - top;
+        let row_bytes = width as usize * pixel_bytes;
+        let pitch = row_bytes.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
+        let payload = pitch * height as usize;
+        // SAFETY: these are plain queries on live D3D12 objects.
+        let stamp = unsafe {
+            if list.GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT {
+                let frequency = host.queue().GetTimestampFrequency().unwrap_or(0);
+                let mut queries: Option<ID3D12QueryHeap> = None;
+                if frequency > 0 {
+                    let _ = host.device.CreateQueryHeap(
+                        &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 1, NodeMask: 0 },
+                        &mut queries,
+                    );
+                }
+                queries.map(|queries| ColourStamp {
+                    queries, frequency, texture: texture.as_raw() as usize, list: list.as_raw() as usize,
+                })
+            } else {
+                None
+            }
+        };
+        let tail = if stamp.is_some() { size_of::<u64>() } else { 0 };
+        let buffer = host.read_back_buffer((payload + tail) as u64)?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: desc.Format,
+                Width: width,
+                Height: height,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        let area = D3D12_BOX { left, top, front: 0, right, bottom, back: 1 };
+        let prior = D3D12_RESOURCE_STATES(state as i32);
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: the box is inside the texture and the row-aligned
+        // footprint fits the readback buffer. Restore the list's known state.
+        unsafe {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            if prior != copy {
+                list.ResourceBarrier(&[crate::host::transition(texture, prior, copy)]);
+            }
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&area));
+            if let Some(stamp) = &stamp {
+                // The row-aligned payload ends on an eight-byte boundary.
+                list.EndQuery(&stamp.queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                list.ResolveQueryData(&stamp.queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, &buffer, payload as u64);
+            }
+            if prior != copy {
+                list.ResourceBarrier(&[crate::host::transition(texture, copy, prior)]);
+            }
+        }
+        let prefix = if dlss { "dlss" } else { "scene" };
+        let path = folder.join(format!("{prefix}-{id}-{stage}-{left}-{top}-{width}x{height}.{encoding}"));
+        Some(Self { buffer, path, row_bytes, pitch, rows: height as usize, stamp })
+    }
+
+    pub(crate) fn save(&self) {
+        let mut pointer = std::ptr::null_mut();
+        // SAFETY: the list's fence completed and the buffer covers the crop.
+        let (packed, ticks) = unsafe {
+            if self.buffer.Map(0, None, Some(&mut pointer)).is_err() {
+                return;
+            }
+            if pointer.is_null() {
+                self.buffer.Unmap(0, None);
+                return;
+            }
+            let padded = std::slice::from_raw_parts(pointer.cast::<u8>(), self.pitch * self.rows);
+            let mut packed = Vec::with_capacity(self.row_bytes * self.rows);
+            for row in padded.chunks_exact(self.pitch) {
+                packed.extend_from_slice(&row[..self.row_bytes]);
+            }
+            let ticks = self.stamp.as_ref().map(|_| {
+                pointer.cast::<u8>().add(self.pitch * self.rows).cast::<u64>().read_unaligned()
+            });
+            self.buffer.Unmap(0, None);
+            (packed, ticks)
+        };
+        if let Err(error) = std::fs::write(&self.path, packed) {
+            tracing::warn!(%error, path = %self.path.display(), "could not save colour probe");
+            return;
+        }
+        if let (Some(stamp), Some(ticks)) = (&self.stamp, ticks) {
+            let path = self.path.with_extension("gpu.txt");
+            let meta = format!(
+                "ticks={ticks}\nfrequency={}\ntexture={:#x}\nlist={:#x}\n",
+                stamp.frequency, stamp.texture, stamp.list,
+            );
+            if let Err(error) = std::fs::write(&path, meta) {
+                tracing::warn!(%error, path = %path.display(), "could not save colour probe timestamp");
+            }
+        }
+    }
+}
+
+/// GPU coverage for one recorded draw of the material being investigated.
+pub(crate) struct TileDrawBack {
+    path: PathBuf,
+    metadata: String,
+    statistics: ID3D12QueryHeap,
+    occlusion: ID3D12QueryHeap,
+    buffer: ID3D12Resource,
+    has_scale: bool,
+}
+
+impl TileDrawBack {
+    const STATS_BYTES: usize = size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>();
+    const BYTES: usize = Self::STATS_BYTES + size_of::<u64>();
+
+    pub(crate) fn begin(
+        list: &ID3D12GraphicsCommandList, path: PathBuf, metadata: String, scale: Option<(&ID3D12Resource, u64)>,
+    ) -> Option<Self> {
+        let host = crate::host::host()?;
+        let scale_bytes = if scale.is_some() { 16 } else { 0 };
+        let buffer = host.read_back_buffer(Self::BYTES as u64 + scale_bytes)?;
+        // SAFETY: an open direct list and separate query heaps for the two counters.
+        unsafe {
+            if list.GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT {
+                return None;
+            }
+            let make = |kind| {
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                host.device.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC { Type: kind, Count: 1, NodeMask: 0 },
+                    &mut heap,
+                ).ok()?;
+                heap
+            };
+            let statistics = make(D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS)?;
+            let occlusion = make(D3D12_QUERY_HEAP_TYPE_OCCLUSION)?;
+            if let Some((source, offset)) = scale {
+                // The source is a shadow buffer of this draw's SRV. Its
+                // promoted read states include the copy source access.
+                list.CopyBufferRegion(&buffer, Self::BYTES as u64, source, offset, scale_bytes);
+            }
+            list.BeginQuery(&statistics, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+            list.BeginQuery(&occlusion, D3D12_QUERY_TYPE_OCCLUSION, 0);
+            Some(Self { path, metadata, statistics, occlusion, buffer, has_scale: scale.is_some() })
+        }
+    }
+
+    pub(crate) fn end(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: the same open list and queries begun by begin. Both results
+        // fit in the readback buffer and start at eight-byte-aligned offsets.
+        unsafe {
+            list.EndQuery(&self.occlusion, D3D12_QUERY_TYPE_OCCLUSION, 0);
+            list.EndQuery(&self.statistics, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+            list.ResolveQueryData(&self.statistics, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, &self.buffer, 0);
+            list.ResolveQueryData(&self.occlusion, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, &self.buffer, Self::STATS_BYTES as u64);
+        }
+    }
+
+    pub(crate) fn save(&self) {
+        let mut data = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: Self::BYTES + if self.has_scale { 16 } else { 0 } };
+        // SAFETY: the list completed and the result offsets fit its buffer.
+        let (stats, samples, scale) = unsafe {
+            if self.buffer.Map(0, Some(&range), Some(&mut data)).is_err() {
+                return;
+            }
+            if data.is_null() {
+                self.buffer.Unmap(0, None);
+                return;
+            }
+            let stats = data.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>().read_unaligned();
+            let samples = data.cast::<u8>().add(Self::STATS_BYTES).cast::<u64>().read_unaligned();
+            let scale = self.has_scale.then(|| {
+                data.cast::<u8>().add(Self::BYTES).cast::<[f32; 4]>().read_unaligned()
+            });
+            self.buffer.Unmap(0, None);
+            (stats, samples, scale)
+        };
+        let text = format!(
+            "{}ia_vertices={}\nia_primitives={}\nvs_invocations={}\nps_invocations={}\nsamples={}\nscale={scale:?}\n",
+            self.metadata, stats.IAVertices, stats.IAPrimitives, stats.VSInvocations, stats.PSInvocations, samples,
+        );
+        if let Err(error) = std::fs::write(&self.path, text) {
+            tracing::warn!(%error, path = %self.path.display(), "could not save material draw coverage");
+        }
+    }
 }
 
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
@@ -50,7 +352,7 @@ pub(crate) fn listed(n: u64) -> bool {
     named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
 }
 
-/// With a capture folder, for the frames [`listed`]: `what` is added to
+/// With a capture folder, for the frames [`listed`] or triggered: `what` is added to
 /// the frame's `frame-<n>-ops.txt`, one line per draw, dispatch, copy or
 /// drop in the order recorded (the title records on several threads, so
 /// lines of different lists interleave; each names its list). The file
@@ -60,7 +362,7 @@ pub(crate) fn listed(n: u64) -> bool {
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
     let frame = crate::queue::presented() + 1;
-    if !listed(frame) {
+    if !listed(frame) && !ops_triggered(frame) {
         // Before the world: the last lines are kept, and written out when
         // it starts (`before-world-ops.txt`): what the title drew just
         // before (the title shows a title card there, whose text
@@ -123,11 +425,133 @@ fn world_on() -> bool {
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Records command metadata for three frames after a foreground capture
+/// script puts `ops.trigger` in `VICTORY_CAPTURE`. Command tracing alone
+/// does not change list submission or fence ordering.
+static OPS_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn arm_ops(frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if OPS_START.load(Relaxed) != 0
+        || !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_OPS_TRIGGER"))
+    {
+        return;
+    }
+    if let Some(folder) = folder()
+        && std::fs::remove_file(folder.join("ops.trigger")).is_ok()
+    {
+        let start = frame + 1;
+        OPS_START.store(start, Relaxed);
+        if phone_sequence() {
+            tracing::info!(start, end = start + ops_window() - 1, "command capture armed");
+        } else {
+            tracing::info!(start, end = start + 2, "capturing three frames of command metadata");
+        }
+    }
+}
+
+fn ops_triggered(frame: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let start = OPS_START.load(Relaxed);
+    start != 0 && frame.wrapping_sub(start) < ops_window()
+}
+
+fn ops_window() -> u64 {
+    if phone_sequence() { 12 } else { 3 }
+}
+
+pub(crate) fn phone_sequence() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_PHONE_SEQUENCE"))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SceneColourPass {
+    Material,
+    Lighting,
+    Tiles,
+}
+
+fn scene_colour_on(frame: u64) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_SCENE_COLOUR")) && ops_triggered(frame)
+}
+
+/// Take one set of inputs from each selected deferred pass.
+pub(crate) fn claim_scene_colour(frame: u64, pass: SceneColourPass) -> Option<&'static PathBuf> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static CLAIMED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    if !scene_colour_on(frame) {
+        return None;
+    }
+    let folder = folder()?;
+    (!CLAIMED[pass as usize].swap(true, Relaxed)).then_some(folder)
+}
+
+pub(crate) fn claim_tile_draw(frame: u64) -> Option<(&'static PathBuf, u32)> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static CLAIMED: AtomicU32 = AtomicU32::new(0);
+    if !scene_colour_on(frame) {
+        return None;
+    }
+    let folder = folder()?;
+    let index = CLAIMED.fetch_update(Relaxed, Relaxed, |count| (count < 4).then_some(count + 1)).ok()?;
+    Some((folder, index))
+}
+
+pub(crate) fn trace_gbuffer_writers(frame: u64) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_GBUFFER_WRITERS")) && ops_triggered(frame)
+}
+
+pub(crate) fn trace_gbuffer_draws(frame: u64) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_GBUFFER_DRAWS")) && ops_triggered(frame)
+}
+
+pub(crate) fn trace_phone_video(frame: u64) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_PHONE_VIDEO")) && ops_triggered(frame)
+}
+
+pub(crate) fn claim_phone_video() -> Option<(&'static PathBuf, u32)> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static CLAIMED: AtomicU32 = AtomicU32::new(0);
+    let folder = folder()?;
+    let index = CLAIMED.fetch_update(Relaxed, Relaxed, |count| (count < 2).then_some(count + 1)).ok()?;
+    Some((folder, index))
+}
+
+pub(crate) fn trace_exposure(frame: u64) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_EXPOSURE")) && ops_triggered(frame)
+}
+
+/// Limit the probe to four writes to the alternating exposure history.
+pub(crate) fn claim_exposure() -> Option<(&'static PathBuf, u32)> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static CLAIMED: AtomicU32 = AtomicU32::new(0);
+    let folder = folder()?;
+    let index = CLAIMED.fetch_update(Relaxed, Relaxed, |count| (count < 4).then_some(count + 1)).ok()?;
+    Some((folder, index))
+}
+
+/// Keep the writer census to a small number of asynchronous readback pairs.
+pub(crate) fn claim_gbuffer_writer() -> Option<(&'static PathBuf, u32)> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static CLAIMED: AtomicU32 = AtomicU32::new(0);
+    let folder = folder()?;
+    let index = CLAIMED.fetch_update(Relaxed, Relaxed, |count| (count < 16).then_some(count + 1)).ok()?;
+    Some((folder, index))
+}
+
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    arm_ops(frame);
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
@@ -353,8 +777,13 @@ pub(crate) fn save_read_back(
 /// structure: floats scaled by their largest value, depth by its range).
 /// The host copies are held: the title may release a target before the
 /// frame is presented.
-static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
-    std::sync::Mutex::new(Vec::new());
+struct DumpTarget {
+    resource: usize,
+    host: std::sync::Arc<crate::resource::HostTexture>,
+    memory: Option<(u64, u64)>,
+}
+
+static TARGETS: std::sync::Mutex<Vec<DumpTarget>> = std::sync::Mutex::new(Vec::new());
 
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -363,15 +792,74 @@ fn dump_on() -> bool {
 
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    let frame = crate::queue::presented() + 1;
+    let all_targets = dump_on() && listed(frame);
+    let narrow = ops_triggered(frame).then(target_filter).flatten();
+    if resource.is_null() || (!all_targets && narrow.is_none()) {
         return;
     }
-    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !targets.iter().any(|&(r, _)| r == resource as usize)
-        && let Some(copy) = crate::resource::host_copy(resource)
-    {
-        targets.push((resource as usize, copy));
+    let Some(copy) = crate::resource::host_copy(resource) else { return };
+    if !all_targets && let Some(shape) = narrow {
+        // SAFETY: the host copy holds a live resource.
+        let d = unsafe { copy.texture.GetDesc() };
+        if (d.Width, d.Height, d.Format.0) != shape
+            || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || d.SampleDesc.Count != 1
+            || d.DepthOrArraySize != 1
+        {
+            return;
+        }
     }
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if (all_targets || targets.is_empty()) && !targets.iter().any(|target| target.resource == resource as usize) {
+        let memory = narrow.and_then(|_| {
+            let (address, desc) = crate::resource::texture_memory(resource)?;
+            let bytes = crate::resource::texture_layout(&desc).map_or(1, |layout| layout.size);
+            Some((address as u64, bytes))
+        });
+        targets.push(DumpTarget { resource: resource as usize, host: copy, memory });
+    }
+}
+
+/// One matching RGBA8 or D24S8 texture per armed frame. The size limit keeps the
+/// readback bounded even if the foreground watcher matches the wrong shot.
+fn target_filter() -> Option<(u64, u32, i32)> {
+    static FILTER: std::sync::OnceLock<Option<(u64, u32, i32)>> = std::sync::OnceLock::new();
+    *FILTER.get_or_init(|| {
+        let request = std::env::var("VICTORY_CAPTURE_OPS_TARGET").ok()?;
+        let (size, format) = request.split_once(':')?;
+        let (width, height) = size.split_once('x')?;
+        let width: u64 = width.parse().ok()?;
+        let height: u32 = height.parse().ok()?;
+        let format: i32 = format.parse().ok()?;
+        (matches!(format, 27..=29 | 44) && matches!(width.checked_mul(u64::from(height)), Some(1..=1_048_576)))
+            .then_some((width, height, format))
+    })
+}
+
+pub(crate) fn target_triggered(frame: u64) -> bool {
+    ops_triggered(frame) && target_filter().is_some()
+}
+
+/// Report the selected render target's state at list boundaries. In the
+/// experimental run, leave a longer window for foreground frame sampling.
+pub(crate) fn target_state_probe(frame: u64) -> Option<((u64, u32, i32), bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let fix = (*MODE.get_or_init(|| {
+        match std::env::var("VICTORY_PROBE_TARGET_SRV").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        }
+    }))?;
+    let first = OPS_START.load(Relaxed);
+    let frames = if fix { 40 } else { 3 };
+    if first == 0 || frame.wrapping_sub(first) >= frames {
+        return None;
+    }
+    let shape = target_filter()?;
+    matches!(shape.2, 27..=29).then_some((shape, fix))
 }
 
 /// At the present of frame `frame`: saves the noted targets.
@@ -379,16 +867,24 @@ pub(crate) fn dump_targets(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
-    for (i, (resource, copy)) in targets.iter().enumerate() {
-        let texture = &copy.texture;
+    for (i, target) in targets.iter().enumerate() {
+        let texture = &target.host.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
         }
         // Every submission has run; the dump's list moves it there and back.
-        let state = copy.state.load(Relaxed);
-        dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
+        let state = target.host.state.load(Relaxed);
+        if let Some((address, bytes)) = target.memory && let Some(folder) = folder() {
+            let report = crate::descriptor::dump_target_slots(target.resource, address, bytes, frame, texture)
+                .unwrap_or_else(|| "No active title view heap could be inspected.\n".to_owned());
+            let name = format!("frame-{frame}-{:x}-target-slots.txt", target.resource);
+            if let Err(error) = std::fs::write(folder.join(name), format!("host state={state:#x}\n{report}")) {
+                tracing::warn!(%error, frame, "could not save filtered target bindings");
+            }
+        }
+        dump_one(host, texture, state, frame, i, target.resource as crate::object::This, &d);
     }
 }
 
@@ -440,8 +936,30 @@ fn dump_one(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
+        if data.is_null() {
+            buffer.Unmap(0, None);
+            return;
+        }
         let pitch = f.RowPitch as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let name = format!(
+            "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
+            d.Width, d.Height, d.Format.0
+        );
+        if target_triggered(frame)
+            && Some((d.Width, d.Height, d.Format.0)) == target_filter()
+            && let Some(folder) = folder()
+        {
+            let row_bytes = f.Width as usize * 4;
+            let mut packed = Vec::with_capacity(row_bytes * f.Height as usize);
+            for row in rows.chunks_exact(pitch) {
+                packed.extend_from_slice(&row[..row_bytes]);
+            }
+            let extension = if d.Format.0 == 44 { "d24x8" } else { "rgba8" };
+            if let Err(error) = std::fs::write(folder.join(format!("{name}.{extension}")), packed) {
+                tracing::warn!(%error, ?resource, frame, "could not save filtered target");
+            }
+        }
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -463,10 +981,6 @@ fn dump_one(
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
-            let name = format!(
-                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
-                d.Width, d.Height, d.Format.0
-            );
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
@@ -493,7 +1007,24 @@ fn stencil_values(
         if h == 0 || w == 0 || buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
+        if data.is_null() {
+            buffer.Unmap(0, None);
+            return;
+        }
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (h - 1) + w);
+        if target_triggered(frame)
+            && target_filter() == Some((w as u64, h as u32, 44))
+            && let Some(folder) = folder()
+        {
+            let mut packed = Vec::with_capacity(w * h);
+            for y in 0..h {
+                packed.extend_from_slice(&rows[y * pitch..y * pitch + w]);
+            }
+            let name = format!("frame-{frame}-{resource:?}-{w}x{h}.stencil8");
+            if let Err(error) = std::fs::write(folder.join(name), packed) {
+                tracing::warn!(%error, ?resource, frame, "could not save filtered stencil plane");
+            }
+        }
         let mut values = [0u32; 256];
         let mut bits = [0u32; 8];
         // Left, top, right, bottom of the texels with bit 3.

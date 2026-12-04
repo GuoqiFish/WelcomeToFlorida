@@ -30,6 +30,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
+mod ask_cost;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -332,7 +334,7 @@ thread_local! {
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
-fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+fn kernel_written(first: usize, last: usize, measure: bool) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -342,8 +344,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = (measure || cfg!(feature = "diagnostics")).then(std::time::Instant::now);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -355,21 +356,25 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        let elapsed_ns = started.map_or(0, |start| start.elapsed().as_nanos() as u64);
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
-            tally(11, started.elapsed().as_nanos() as u64);
+            tally(11, elapsed_ns);
         }
         if failed {
             return None;
+        }
+        if measure {
+            ask_cost::sample(last - first, count, elapsed_ns, AHEAD_GAP);
         }
         #[cfg(feature = "diagnostics")]
         {
             tally(12, count as u64);
             use crate::copystat::{C, add};
             add(C::Watches, 1);
-            add(C::WatchUs, started.elapsed().as_micros() as u64);
-            slow(started.elapsed().as_micros() as u64);
+            add(C::WatchUs, elapsed_ns / 1000);
+            slow(elapsed_ns / 1000);
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
@@ -392,22 +397,30 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+const INITIAL_ADAPTIVE_GAP: usize = (512 << 10) / PAGE;
 
 /// Limit the unrequested pages scanned by a submission-wide query.
 /// Based on VIctory-NVIDIA #4571. Keep the existing limit until measured here.
-fn once_gap() -> usize {
-    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn explicit_once_gap() -> Option<usize> {
+    static GAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
-        let Some(kb) = std::env::var("VICTORY_ASK_ONCE_GAP_KB")
+        let kb = std::env::var("VICTORY_ASK_ONCE_GAP_KB")
             .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-        else {
-            return AHEAD_GAP;
-        };
+            .and_then(|value| value.trim().parse::<usize>().ok())?;
         let pages = (kb.saturating_mul(1024) / PAGE).min(AHEAD_MAX);
         tracing::info!(kb = pages * (PAGE / 1024), "submission write-watch gap (VICTORY_ASK_ONCE_GAP_KB)");
-        pages
+        Some(pages)
     })
+}
+
+fn adaptive_once_gap() -> bool {
+    explicit_once_gap().is_none() && ask_cost::enabled()
+}
+
+pub(crate) fn log_join_gap() {
+    if once() && adaptive_once_gap() {
+        ask_cost::log(INITIAL_ADAPTIVE_GAP, PAGE);
+    }
 }
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
@@ -417,10 +430,10 @@ fn once_gap() -> usize {
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    ask_ahead_with_gap(ranges, AHEAD_GAP);
+    ask_ahead_with_gap(ranges, AHEAD_GAP, false);
 }
 
-fn ask_ahead_with_gap(ranges: &[(usize, usize)], gap: usize) {
+fn ask_ahead_with_gap(ranges: &[(usize, usize)], gap: usize, measure: bool) {
     if ranges.len() < 2 {
         return;
     }
@@ -469,7 +482,7 @@ fn ask_ahead_with_gap(ranges: &[(usize, usize)], gap: usize) {
         Some(run)
     });
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut ask = |(i, k, _, _)| ask_run(&pieces[i..k], &mut asked, &mut written);
+    let mut ask = |(i, k, _, _)| ask_run(&pieces[i..k], &mut asked, &mut written, measure);
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = if local {
         let runs: Vec<_> = runs.collect();
@@ -665,18 +678,22 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
-    keep_asking(ranges, once_gap());
+    let adaptive = adaptive_once_gap();
+    let gap = explicit_once_gap().unwrap_or_else(|| {
+        if adaptive { ask_cost::gap(INITIAL_ADAPTIVE_GAP) } else { AHEAD_GAP }
+    });
+    keep_asking(ranges, gap, adaptive);
 }
 
-fn keep_asking(ranges: &[(usize, usize)], gap: usize) {
+fn keep_asking(ranges: &[(usize, usize)], gap: usize, measure: bool) {
     ask_once_end();
-    ask_ahead_with_gap(ranges, gap);
-    ask_rest(ranges);
+    ask_ahead_with_gap(ranges, gap, measure);
+    ask_rest(ranges, measure);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
-fn ask_rest(ranges: &[(usize, usize)]) {
+fn ask_rest(ranges: &[(usize, usize)], measure: bool) {
     let local = hold_pages();
     let _all = (!local).then(Asking::hold_all);
     // (Read, not taken: holding only its own pages ([`hold_pages`]), this
@@ -703,7 +720,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut written = Vec::new();
     let mut ask = |(first, last)| {
         if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
+            && let Some(pages) = kernel_written(first, last, measure)
         {
             written.extend(pages);
             ahead.push((first, last));
@@ -775,20 +792,20 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
 /// asked to `asked` and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>, measure: bool) {
     if pieces.len() < 2 {
         return;
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if let Some(pages) = kernel_written(first, last) {
+    if let Some(pages) = kernel_written(first, last, measure) {
         written.extend(pages);
         asked.push((first, last));
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(a, asked, written);
-    ask_run(b, asked, written);
+    ask_run(a, asked, written, measure);
+    ask_run(b, asked, written, measure);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -857,7 +874,7 @@ fn writes_with<T>(
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let pages = match if refused { None } else { kernel_written(first, last, false) } {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -3827,7 +3844,7 @@ mod tests {
         let (copied, _) = writes(p, p + 4 * PAGE, false).expect("watched");
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
-        ask_rest(&ranges);
+        ask_rest(&ranges, false);
         let last = journal().written.get(&(p / PAGE + 1)).copied();
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
@@ -3846,7 +3863,7 @@ mod tests {
         assert_ne!(p, 0);
         let submission = (p, p + 2 * PAGE);
         let batch = [(p + 2 * PAGE, p + 3 * PAGE), (p + 3 * PAGE, p + 4 * PAGE)];
-        ask_rest(&[submission]);
+        ask_rest(&[submission], false);
         let before = asked(submission.0, submission.1);
         ask_ahead(&batch);
         ask_ahead_done();
@@ -3888,7 +3905,7 @@ mod tests {
                 ((p + SIZE - PAGE) as *mut u8).write_volatile(1);
             }
             let ranges = [(p, p + PAGE), (p + SIZE - PAGE, p + SIZE)];
-            keep_asking(&ranges, gap);
+            keep_asking(&ranges, gap, false);
             let endpoints = ranges.map(|(start, end)| asked(start, end));
             let queried_middle = asked(middle, middle + PAGE);
             let middle_writes = writes(middle, middle + PAGE, false);

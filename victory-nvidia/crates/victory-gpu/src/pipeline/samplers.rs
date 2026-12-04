@@ -44,6 +44,49 @@ unsafe impl Send for Made {}
 
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
+struct PrimedOrder {
+    samplers: HashSet<Words>,
+    key: [u8; 32],
+}
+
+static PRIMED_ORDER: OnceLock<PrimedOrder> = OnceLock::new();
+
+impl PrimedOrder {
+    fn new(order: &[Words]) -> Self {
+        let mut hash = blake3::Hasher::new();
+        for sampler in order {
+            for word in sampler {
+                hash.update(&word.to_le_bytes());
+            }
+        }
+        Self {
+            samplers: order.iter().copied().collect(),
+            key: *hash.finalize().as_bytes(),
+        }
+    }
+
+    fn key_for(&self, mut needed: impl Iterator<Item = Words>) -> Option<[u8; 32]> {
+        needed.all(|sampler| self.samplers.contains(&sampler)).then_some(self.key)
+    }
+}
+
+/// Only samplers created during the initial device setup can use this key.
+/// Samplers first discovered during the run can use the next run's order.
+pub(super) fn library_order(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<[u8; 32]> {
+    PRIMED_ORDER.get()?.key_for(samplers.iter().map(|s| [
+        s.Filter.0 as u32,
+        s.AddressU.0 as u32,
+        s.AddressV.0 as u32,
+        s.AddressW.0 as u32,
+        s.MipLODBias.to_bits(),
+        s.MaxAnisotropy,
+        s.ComparisonFunc.0 as u32,
+        s.BorderColor.0 as u32,
+        s.MinLOD.to_bits(),
+        s.MaxLOD.to_bits(),
+    ]))
+}
+
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_ORDER").is_some_and(|v| v == "1"))
@@ -75,7 +118,7 @@ pub(crate) fn order() -> Vec<u8> {
 /// made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if enabled() {
-        let made = sync(device, &[]);
+        let made = sync(device, &[], true);
         tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
     }
 }
@@ -96,7 +139,7 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
             return;
         }
     }
-    sync(&host.device, &words);
+    sync(&host.device, &words, false);
 }
 
 fn aniso_point_mip(device: &ID3D12Device) -> bool {
@@ -170,16 +213,19 @@ fn open_alone() -> Option<std::fs::File> {
 /// Makes what the list holds and this process has not made yet, in the
 /// list's order, then `mine` where new (added to the list). How many this
 /// process has made in all.
-fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
+fn sync(device: &ID3D12Device, mine: &[Words], priming: bool) -> usize {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
     let mut file = open_alone();
     let mut listed = String::new();
-    if let Some(file) = &mut file {
-        let _ = file.read_to_string(&mut listed);
-    }
+    let read_order = file.as_mut().is_some_and(|file| file.read_to_string(&mut listed).is_ok());
+    let mut reliable_order = priming && read_order && made.known.is_empty();
     let mut new = Vec::new();
-    for w in listed.lines().filter_map(parse) {
+    for line in listed.lines().filter(|line| !line.trim().is_empty()) {
+        let Some(w) = parse(line) else {
+            reliable_order = false;
+            continue;
+        };
         if made.known.insert(w) {
             new.push(w);
         }
@@ -195,8 +241,14 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
     for w in &new {
         match root_with(device, w) {
             Ok(root) => made.kept.push(root),
-            Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
+            Err(e) => {
+                reliable_order = false;
+                tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused");
+            }
         }
+    }
+    if reliable_order && !new.is_empty() {
+        let _ = PRIMED_ORDER.set(PrimedOrder::new(&new));
     }
     if let Some(file) = &mut file
         && !added.is_empty()
@@ -255,6 +307,16 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_keys_use_the_primed_order_and_reject_unprimed_samplers() {
+        let listed = [[1; 10], [2; 10]];
+        let forward = PrimedOrder::new(&listed);
+        let reverse = PrimedOrder::new(&[listed[1], listed[0]]);
+        assert_ne!(forward.key, reverse.key);
+        assert_eq!(forward.key_for(listed.into_iter()), Some(forward.key));
+        assert_eq!(forward.key_for([[3; 10]].into_iter()), None);
+    }
 
     #[test]
     fn a_line_reads_back_as_its_sampler() {

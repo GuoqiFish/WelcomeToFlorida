@@ -4,7 +4,7 @@
 
 ## 单文件启动器
 
-将 `WelcomeToFlorida.exe` 放到游戏根目录，与 `game_scarlett_master.exe` 同级。双击打开启动器，点击「启动游戏」。默认采用 `PlayWithSave.ps1` 的 Series S 配置，720p 内部渲染，DLSS Quality 输出 1080p，关闭帧生成。游戏进度和游戏内设置共用 `%LOCALAPPDATA%\WTFVI\Data`，着色器和管线缓存使用 `%LOCALAPPDATA%\WelcomeToFlorida\nvidia\cache`。
+将 `WelcomeToFlorida.exe` 放到游戏根目录，与 `game_scarlett_master.exe` 同级。双击打开启动器，点击「启动游戏」。启动器默认使用 Series S、720p 内部渲染与 DLSS Quality 1080p 输出，采用无边框全屏与固定静态采样器顺序，关闭帧生成。已有的超分和帧生成选项由启动器配置继续保存。游戏进度和游戏内设置共用 `%LOCALAPPDATA%\WTFVI\Data`，着色器和管线缓存使用 `%LOCALAPPDATA%\WelcomeToFlorida\nvidia\cache`。
 
 「配置」可以修改游戏、存档、缓存和 Streamline 目录。「超分辨率」可选 DLSS Quality（Q，默认）、DLSS Performance（P）或游戏原生 FidelityFX。以 1080p 输出时，Q 的目标内部渲染分辨率为 1280×720，P 为 960×540。若 Q 启动时崩溃，可以选 P 复测。点击「保存配置」后，下次启动游戏时生效。每次启动的所选模式都会写入诊断日志。Streamline 目录留空会优先使用本机已有的组件，缺失时从 NVIDIA 下载 Streamline 2.14.16 和 DLSS。
 

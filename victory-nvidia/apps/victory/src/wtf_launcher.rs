@@ -304,6 +304,18 @@ impl Settings {
             .filter(|line| !line.starts_with('#'))
             .filter_map(|line| line.split_once('='))
             .collect();
+        // Match the Series S route tested at 720p → 1080p on an 8 GB NVIDIA GPU.
+        // Keep the sampler order identical when preparing and opening its PSO cache.
+        profile.extend([
+            ("VICTORY_SAMPLER_ORDER", "1"),
+            ("VICTORY_CARD_AWAKE", "0"),
+            ("VICTORY_CARD_ACCOUNTING", "1"),
+            ("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "2048"),
+            ("VICTORY_ASK_ONCE_GAP_KB", "8192"),
+            ("VICTORY_PIPELINE_WORKERS", "8"),
+            ("VICTORY_FULLSCREEN", "1"),
+            ("VICTORY_FULLSCREEN_RES", "1920x1080"),
+        ]);
         let mode = match (self.fidelityfx, self.dlss_mode) {
             (true, _) => {
                 profile.extend([
@@ -945,6 +957,29 @@ mod tests {
         assert_eq!(config.frame_generation(), FrameGeneration::X2);
         assert_eq!(fs::read(custom.join("save"))?, b"existing save");
         Ok(())
+    }
+
+    #[test]
+    fn default_launcher_uses_the_series_s_route_profile() {
+        let profile = Settings::default().launch_profile();
+        for (name, expected) in [
+            ("VICTORY_DISPLAY_MODE", "1920x1080"),
+            ("VICTORY_FULLSCREEN", "1"),
+            ("VICTORY_FULLSCREEN_RES", "1920x1080"),
+            ("VICTORY_DLSS_MODE", "quality"),
+            ("VICTORY_DLSS", "1"),
+            ("VICTORY_FRAMEGEN", "0"),
+            ("VICTORY_STREAMLINE_PRESENT", "1"),
+            ("VICTORY_BVH_BUILDER", "0"),
+            ("VICTORY_SAMPLER_ORDER", "1"),
+            ("VICTORY_CARD_AWAKE", "0"),
+            ("VICTORY_CARD_ACCOUNTING", "1"),
+            ("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "2048"),
+            ("VICTORY_ASK_ONCE_GAP_KB", "8192"),
+            ("VICTORY_PIPELINE_WORKERS", "8"),
+        ] {
+            assert_eq!(profile[name], expected, "{name}");
+        }
     }
 
     #[test]

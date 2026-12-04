@@ -37,10 +37,21 @@ const PIPELINES: &str = "known-pipelines.bin";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
-/// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordAt {
+    Created,
+    FirstUse,
+}
+
+/// VICTORY_PIPELINE_BOOK=1 records creations. VICTORY_PIPELINE_BOOK=used
+/// records the pipelines requested by a draw or dispatch for later warmup.
+fn record_at() -> Option<RecordAt> {
+    static AT: OnceLock<Option<RecordAt>> = OnceLock::new();
+    *AT.get_or_init(|| match std::env::var("VICTORY_PIPELINE_BOOK").as_deref() {
+        Ok("1") => Some(RecordAt::Created),
+        Ok("used") => Some(RecordAt::FirstUse),
+        _ => None,
+    })
 }
 
 struct Book {
@@ -56,7 +67,7 @@ static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
 
 fn book() -> Option<&'static Mutex<Book>> {
     BOOK.get_or_init(|| {
-        let dir = super::library::folder().filter(|_| on())?;
+        let dir = super::library::folder()?;
         std::fs::create_dir_all(&dir).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
@@ -87,8 +98,11 @@ fn book() -> Option<&'static Mutex<Book>> {
     .as_ref()
 }
 
-/// The title created a pipeline.
-pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+/// Retain the pipeline's replayable record at the configured point.
+pub(super) fn note(at: RecordAt, key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+    if record_at() != Some(at) {
+        return;
+    }
     let Some(book) = book() else { return };
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
@@ -122,9 +136,12 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     book.added += 1;
 }
 
-/// Writes what was noted.
-fn flush() {
+/// Writes what was noted. End-of-run flushing and the background writer
+/// append their shader and pipeline records as consecutive batches.
+pub(super) fn flush() {
     let Some(Some(book)) = BOOK.get() else { return };
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, new, added) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
         if book.added == 0 {
@@ -225,15 +242,27 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
-/// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// Uses earlier shader translations and their sampler ordering.
 pub fn use_translations(dir: PathBuf) {
     super::samplers::use_folder(dir.with_file_name("pipelines"));
     crate::shader_cache::use_shader_cache(dir);
 }
 
-/// Makes the host pipelines of those of `which` (numbers in the file) and
-/// lets each go again: the driver's cache on disk keeps them. `each` is told
+/// Also enables the renderer's pipeline library for this warmup process.
+pub fn use_library(shaders: PathBuf) {
+    super::library::use_pipeline_cache(shaders.with_file_name("pipelines"));
+    use_translations(shaders);
+}
+
+/// Saves the batch and reports serialized bytes and successful library loads.
+pub fn keep_library() -> std::io::Result<(u64, u64)> {
+    let bytes = super::library::save_warmed()?;
+    let loaded = super::library::LOADED.load(std::sync::atomic::Ordering::Relaxed);
+    Ok((bytes, loaded))
+}
+
+/// Makes the host pipelines of those of `which` (numbers in the file).
+/// The driver and the enabled pipeline library can reuse them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
@@ -466,6 +495,29 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn pipeline_book_records_at_the_selected_point() {
+        let Some(at) = record_at() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        super::super::library::use_pipeline_cache(dir.path().to_owned());
+        let shader = super::super::shader("pixel", b"pipeline book test");
+        let shaders = [shader];
+        let created = "03".repeat(16);
+        let requested = "04".repeat(16);
+        note(RecordAt::Created, &created, &shaders, None);
+        note(RecordAt::FirstUse, &requested, &shaders, None);
+        note(RecordAt::FirstUse, &requested, &shaders, None);
+        flush();
+
+        let expected = if at == RecordAt::Created { created } else { requested };
+        assert_eq!(keys(dir.path()), [expected]);
+        let mut recorded = Vec::new();
+        walk_shaders(dir.path(), |stage, hash, _, size| {
+            recorded.push((stage, hash, size));
+        });
+        assert_eq!(recorded, [(1, *blake3::hash(b"pipeline book test").as_bytes(), 18)]);
     }
 
     #[test]

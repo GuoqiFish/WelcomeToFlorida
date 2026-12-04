@@ -129,6 +129,10 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Warm the renderer's D3D12 pipeline library in the selected cache.
+        /// Batches run in one worker process at a time so they can extend the same file.
+        #[arg(long)]
+        host_library: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -277,7 +281,9 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, host_library, these } => {
+            warm::run(jobs, limit, again, used, host_library, these)
+        }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]

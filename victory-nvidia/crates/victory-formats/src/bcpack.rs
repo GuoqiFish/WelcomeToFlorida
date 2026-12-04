@@ -129,8 +129,8 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 32 i16).
+    /// Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
@@ -222,10 +222,9 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // The first index follows the widths, including entries where
+                // that word repeats the widths (VIctory-NVIDIA f9de61c5).
+                for v in ix.ix.as_flattened_mut() {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -1699,15 +1698,40 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
     #[test]
-    fn bc7_dictionary_indices_line_up() {
-        let t = Tables::builtin().unwrap();
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
+    fn bc7_dictionary_indices_keep_their_pixel_order() {
+        const ENTRY_BYTES: usize = 50 + 2 + 32 * 2;
+        const LANES: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let expected: [[u16; 16]; 2] = [
+            [2, 1, 3, 5, 7, 9, 11, 13, 15, 0, 1, 4, 2, 3, 6, 8],
+            [4, 6, 8, 10, 12, 14, 15, 0, 13, 11, 9, 7, 5, 3, 1, 2],
+        ];
+        let mut bytes = tables();
+        let dictionary = &mut bytes[TABLES_SIZE - DICTIONARY * ENTRY_BYTES..];
+        for (entry, indices) in dictionary.chunks_exact_mut(ENTRY_BYTES).zip(expected) {
+            entry[50] = 4; // Set 0 uses four bits. Set 1 is unused.
+            for (slot, index) in entry[52..].chunks_exact_mut(2).zip(indices) {
+                slot.copy_from_slice(&index.to_le_bytes());
+            }
+        }
+        let t = Tables::parse(&bytes).unwrap();
+
+        for (entry, indices) in expected.into_iter().enumerate() {
+            let mut record = vec![0u8; 32];
+            record[2 + entry] = 1; // References 1 and 2 select entries 0 and 1 at block 0.
+            record[5] = zigzag(-1); // Distinct red endpoints make index order observable.
+            let src = stream(&t, &LANES, 2, &[record]);
+            let mut dst = [0u8; 16];
+            decode(7, &src, &mut dst, &t).unwrap();
+
+            // Mode 6 stores its indices after the 7-bit mode, 56 endpoint bits and 2 p-bits.
+            let payload = u128::from_le_bytes(dst) >> 65;
+            let mut actual = [0u16; 16];
+            actual[0] = (payload & 7) as u16;
+            for (pixel, index) in actual.iter_mut().skip(1).enumerate() {
+                *index = ((payload >> (3 + 4 * pixel)) & 15) as u16;
+            }
+            assert_eq!(actual, indices, "dictionary entry {entry}");
         }
     }
 }

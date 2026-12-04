@@ -26,17 +26,35 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(
+    jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, host_library: bool, these: Option<String>,
+) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
-        return make(&dir, &these);
+        return make(&dir, &these, host_library);
     }
     let began = Instant::now();
-    victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    let fingerprint = known::fingerprint();
-    let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
+    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
+    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let early: HashSet<&str> = early.lines().collect();
+    // Those earlier runs drew with first, the others in no order (by key).
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            !bad.contains(key) && (!used || early.contains(key))
+        })
+        .collect();
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if host_library {
+        all.truncate(limit.unwrap_or(usize::MAX));
+        return into_host_library(&dir, &all, &keys);
+    }
+    known::use_translations(dir.with_file_name("shaders"));
+    let fingerprint = known::fingerprint();
+    let done_file = dir.join("warm-done.txt");
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -46,18 +64,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             done.insert(key);
         }
     }
-    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
-    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
-    let early: HashSet<&str> = early.lines().collect();
-    // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
-        })
-        .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if !again {
+        all.retain(|&n| !done.contains(keys[n].as_str()));
+    }
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
@@ -81,7 +90,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
+                        let (made, ended) = child(rest, false, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
@@ -131,30 +140,73 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     Ok(())
 }
 
+fn into_host_library(dir: &Path, all: &[usize], keys: &[String]) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    println!("host pipeline library: {} selected in {}", all.len(), dir.display());
+    if all.is_empty() {
+        return Ok(());
+    }
+    let lock_path = dir.join("host-pipelines.warm.lock");
+    let _writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&lock_path)
+        .with_context(|| format!("opening {} for an exclusive warmup", lock_path.display()))?;
+    let began = Instant::now();
+    let mut created_or_loaded = 0;
+    for chunk in all.chunks(AT_ONCE) {
+        let (reported, ended) = child(chunk, true, |_, _, there| created_or_loaded += usize::from(there));
+        if let Some(reason) = ended {
+            let key = chunk.get(reported).map(|&n| keys[n].as_str()).unwrap_or("saving the completed batch");
+            anyhow::bail!("host pipeline library: {key}: {reason}");
+        }
+    }
+    println!(
+        "host pipeline library: {created_or_loaded} of {} PSOs created or loaded in {:.1} s",
+        all.len(),
+        began.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(these: &[usize], host_library: bool, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
-        Command::new(exe)
-            .args(["warm", "--these", &list.join(",")])
+        let mut command = Command::new(exe);
+        command.args(["warm", "--these", &list.join(",")]);
+        if host_library {
+            command.arg("--host-library");
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if host_library { Stdio::inherit() } else { Stdio::null() })
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
-    let Ok(mut process) = spawned else { return (these.len(), None) };
-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
+    let mut process = match spawned {
+        Ok(process) => process,
+        Err(error) if host_library => return (0, Some(error.to_string())),
+        Err(_) => return (these.len(), None),
+    };
+    let Some(out) = process.stdout.take() else {
+        return if host_library { (0, Some("worker output is unavailable".into())) } else { (these.len(), None) };
+    };
     let process = Mutex::new(process);
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let mut made = 0;
+    let mut library_finished = false;
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
@@ -168,6 +220,11 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
         });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             *lock(&heard) = Instant::now();
+            if host_library && line.starts_with("host library:") {
+                library_finished = true;
+                println!("{line}");
+                continue;
+            }
             let mut words = line.split(' ');
             if words.next() == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
@@ -182,6 +239,9 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
+        if host_library && (made != these.len() || !library_finished) {
+            return (made, Some("worker did not report all pipelines and the saved library".into()));
+        }
         return (these.len(), None);
     }
     let why = if hung.load(Ordering::Relaxed) {
@@ -193,10 +253,14 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
 }
 
 /// What such a process does.
-fn make(dir: &Path, these: &str) -> Result<()> {
+fn make(dir: &Path, these: &str, host_library: bool) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
-    let cfg = victory_core::Config::load()?;
-    victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    let shaders = dir.with_file_name("shaders");
+    if host_library {
+        known::use_library(shaders);
+    } else {
+        known::use_translations(shaders);
+    }
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {
@@ -208,7 +272,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
-    // Without what a run's end does (nothing to save, the host's threads).
+    if host_library {
+        let (bytes, loaded) = known::keep_library().context("saving the warmed host pipeline library")?;
+        writeln!(out, "host library: loaded {loaded} PSOs, wrote {bytes} bytes")?;
+    }
+    // Stop without joining the host's threads.
     let _ = out.flush();
     std::process::exit(0)
 }

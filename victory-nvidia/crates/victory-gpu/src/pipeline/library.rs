@@ -48,7 +48,7 @@
 //! open (the test below). `VICTORY_LIBRARY_HANDLE=0`: closed, as before.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
@@ -252,17 +252,25 @@ static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// serialise), the pipeline, and since when (`crate::host::now_us`).
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SamplerCache {
+    Ordinary,
+    Bypass,
+    Ordered([u8; 32]),
+}
+
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
-    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STATIC_SAMPLER_CACHE: std::cell::Cell<SamplerCache> = const { std::cell::Cell::new(SamplerCache::Ordinary) };
 }
 
 /// The pipelines this thread makes while the guard lives have static
 /// samplers (`samplers`): they are made, never loaded from or stored in the
-/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
+/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1` and the samplers were
+/// registered in the initial device order.
 ///
 /// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
 /// table of its own and puts their places in that table into the compiled
@@ -282,23 +290,28 @@ thread_local! {
 /// shortcut: they are compiled every run (the driver's own cache on disk
 /// makes that quick); a fixed order of static samplers made before any
 /// pipeline would let the library keep them again.
-pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+pub(crate) fn with_static_samplers(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> StaticSamplers {
+    let cache = if samplers.is_empty() {
+        SamplerCache::Ordinary
+    } else if static_samplers_kept() {
+        super::samplers::library_order(samplers).map_or(SamplerCache::Bypass, SamplerCache::Ordered)
+    } else {
+        SamplerCache::Bypass
+    };
+    StaticSamplers(STATIC_SAMPLER_CACHE.replace(cache))
 }
 
-/// While it lives, the pipelines this thread makes skip the library if they
-/// have static samplers ([`with_static_samplers`]); the setting before it
-/// comes back when it is dropped.
-pub(crate) struct StaticSamplers(bool);
+/// Keeps this thread's sampler cache mode until it finishes the pipeline.
+pub(crate) struct StaticSamplers(SamplerCache);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
-        STATIC_SAMPLERS.set(self.0);
+        STATIC_SAMPLER_CACHE.set(self.0);
     }
 }
 
 /// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
-/// loaded from and stored in the library too, as before.
+/// loaded from and stored in the library when their device order is known.
 fn static_samplers_kept() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -558,6 +571,10 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
+    if let SamplerCache::Ordered(order) = STATIC_SAMPLER_CACHE.get() {
+        h.update(b"static-sampler-order\0");
+        h.update(&order);
+    }
     h.finalize().to_hex()[..32].to_owned()
 }
 
@@ -569,7 +586,7 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+    let Some(library) = library().filter(|_| STATIC_SAMPLER_CACHE.get() != SamplerCache::Bypass) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -635,56 +652,21 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
-    let bytes = {
-        let _all = one_call();
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+    let changed = USED_CHANGED.swap(false, Ordering::Relaxed);
+    let bytes = match save_host_file(dir, library) {
+        Ok(0) if !changed => return,
+        Ok(bytes) => bytes,
+        Err(e) => {
+            USED_CHANGED.fetch_or(changed, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline library not saved");
             return;
-        }
-        if added == 0 {
-            0
-        } else {
-            // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
         }
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
-    if bytes > 0 && library_written.is_ok() {
-        // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
-        if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
-            REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
-            REPLACED[0].fetch_add(1, Ordering::Relaxed);
-        }
-        crate::host::trail(|| {
-            format!(
-                "pipeline library: saved {bytes} bytes, {}",
-                if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
-            )
-        });
-    }
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+    let written = write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
@@ -695,8 +677,50 @@ pub(crate) fn save(now: bool) {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline lists not saved");
+        }
     }
+}
+
+/// Offline warmup only writes the host library. Runtime usage and scheduling
+/// lists describe observations made while playing.
+pub(super) fn save_warmed() -> std::io::Result<u64> {
+    let dir = DIR.get().ok_or_else(|| std::io::Error::other("pipeline cache directory is unavailable"))?;
+    let library = library().ok_or_else(|| std::io::Error::other("D3D12 pipeline library is unavailable"))?;
+    save_host_file(dir, library)
+}
+
+fn save_host_file(dir: &Path, library: &Library) -> std::io::Result<u64> {
+    let _all = one_call();
+    // Keep stores and other saves out until both size and publication are settled.
+    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+    if library.added.load(Ordering::Relaxed) == 0 {
+        return Ok(0);
+    }
+    let tmp = dir.join(format!("host-pipelines-{}.tmp", std::process::id()));
+    // SAFETY: a plain query. The library cannot grow under the save lock.
+    let size = unsafe { library.library.GetSerializedSize() };
+    let _call = call("serialise", "the whole library");
+    if let Err(error) = serialise(&library.library, &tmp, size).and_then(|()| replace_library(dir, &tmp)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    library.added.store(0, Ordering::Relaxed);
+    SAVED.store(size as u64, Ordering::Relaxed);
+    let in_place = !dir.join(NEXT_FILE).exists();
+    if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
+        REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
+        REPLACED[0].fetch_add(1, Ordering::Relaxed);
+    }
+    crate::host::trail(|| {
+        format!(
+            "pipeline library: saved {size} bytes, {}",
+            if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
+        )
+    });
+    Ok(size as u64)
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through
@@ -820,6 +844,39 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
+/// Exact pipeline keys observed missing in the opening, from an optional
+/// `VICTORY_OPENING_PIPELINES` file. The ordinary early list still applies.
+pub(crate) fn wanted_opening(key: &str) -> bool {
+    static OPENING: OnceLock<HashSet<String>> = OnceLock::new();
+    OPENING
+        .get_or_init(|| {
+            let Some(path) = std::env::var_os("VICTORY_OPENING_PIPELINES") else {
+                return HashSet::new();
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(list) => {
+                    let keys = opening_keys(&list);
+                    tracing::info!(pipelines = keys.len(), "opening pipelines to start early");
+                    keys
+                }
+                Err(error) => {
+                    tracing::warn!(?path, %error, "could not read the opening pipeline list");
+                    HashSet::new()
+                }
+            }
+        })
+        .contains(key)
+}
+
+fn opening_keys(list: &str) -> HashSet<String> {
+    list.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|key| key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
     let mut used = used();
@@ -832,6 +889,13 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_list_accepts_exact_keys_once() {
+        let key = "ab23456789abcdef0123456789abcdef";
+        let list = format!("\u{feff}{key}\r\n {key_upper} \r\n1234567890abcdef\r\n{key}.txt\r\n", key_upper = key.to_ascii_uppercase());
+        assert_eq!(opening_keys(&list), HashSet::from([key.to_owned()]));
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
@@ -851,7 +915,7 @@ mod tests {
     fn pipelines_with_static_samplers_skip_the_library() {
         let looked = std::cell::Cell::new(false);
         {
-            let _guard = with_static_samplers(true);
+            let _guard = with_static_samplers(&[D3D12_STATIC_SAMPLER_DESC::default()]);
             let made = pipeline(
                 "with static samplers",
                 |_, _| {
@@ -863,12 +927,28 @@ mod tests {
             assert!(made.is_err());
             assert!(!looked.get(), "the library was asked");
             {
-                let _inner = with_static_samplers(false);
-                assert!(!STATIC_SAMPLERS.get());
+                let _inner = with_static_samplers(&[]);
+                assert!(STATIC_SAMPLER_CACHE.get() == SamplerCache::Ordinary);
             }
-            assert!(STATIC_SAMPLERS.get());
+            assert!(STATIC_SAMPLER_CACHE.get() == SamplerCache::Bypass);
         }
-        assert!(!STATIC_SAMPLERS.get());
+        assert!(STATIC_SAMPLER_CACHE.get() == SamplerCache::Ordinary);
+    }
+
+    #[test]
+    fn ordered_static_samplers_use_distinct_library_names() {
+        let name_for_test = || name("compute", b"root", &[b"code"], "");
+        let ordinary = name_for_test();
+        let first = {
+            let _guard = StaticSamplers(STATIC_SAMPLER_CACHE.replace(SamplerCache::Ordered([1; 32])));
+            name_for_test()
+        };
+        {
+            let _guard = StaticSamplers(STATIC_SAMPLER_CACHE.replace(SamplerCache::Ordered([2; 32])));
+            assert_ne!(name_for_test(), first);
+        }
+        assert_ne!(first, ordinary);
+        assert_eq!(name_for_test(), ordinary);
     }
 
     #[test]

@@ -397,11 +397,25 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
 /// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
 /// about [`JOB`] bytes that end where a block ends.
 pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
+    if crate::asked_for!("VICTORY_LAND_JOB_SCALE") {
+        // From DoubleGhosty/cool_fox #195. Leave two jobs per worker when
+        // there is enough work, and avoid splitting serial work into jobs.
+        let workers = threads();
+        if workers == 1 {
+            return jobs_at_least(pieces, usize::MAX);
+        }
+        let total: usize = pieces.iter().map(|&(_, len)| len).sum();
+        return jobs_at_least(pieces, (total / (2 * workers)).max(JOB));
+    }
+    jobs_at_least(pieces, JOB)
+}
+
+fn jobs_at_least(pieces: &[(usize, usize)], target: usize) -> Vec<std::ops::Range<usize>> {
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let (mut from, mut bytes) = (0, 0);
     for (i, &(at, len)) in pieces.iter().enumerate() {
         let new_block = i == 0 || pieces[i - 1].0 / BLOCK != at / BLOCK;
-        if bytes >= JOB && new_block {
+        if bytes >= target && new_block {
             out.push(from..i);
             (from, bytes) = (i, 0);
         }

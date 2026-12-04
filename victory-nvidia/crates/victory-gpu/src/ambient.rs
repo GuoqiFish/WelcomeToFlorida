@@ -53,6 +53,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use victory_shader::{ResourceType, RootType, UsedResource};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
@@ -98,22 +99,46 @@ fn is_miss(container: &[u8]) -> bool {
     })
 }
 
-/// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
-/// and reads the scene's depth, and where the other writes the light of
-/// visible surfaces: root parameter and place in its table, in dwords.
-pub(crate) const LIGHT: (u8, u32) = (1, 176);
+/// Where the resolve reads scene depth: root parameter and table offset in dwords.
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
-pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
-pub(crate) const AIR: (u8, u32) = (1, 32);
+const AIR: (u8, u32) = (1, 32);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
-pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
+const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+
+/// The resolve's diffuse output (packed R9G9B9E5) and the screen radiance
+/// output have stable guest registers across table layouts.
+pub(crate) fn image_binding(role: Role, used: &[UsedResource]) -> Option<(u8, u32)> {
+    let register = match role {
+        Role::Resolve => 36,
+        Role::Radiance => 45,
+        Role::Air => return Some(AIR),
+        Role::Miss => return Some(MISS_LIGHT),
+    };
+    let mut bindings =
+        used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table && u.lower_bound == register);
+    let first = bindings.next()?;
+    let at = (first.slot, first.table_offset_dwords);
+    bindings.all(|u| (u.slot, u.table_offset_dwords) == at).then_some(at)
+}
+
+/// A stencil SRV identifies the scene's depth/stencil texture. Prefer a compatible
+/// depth view of that texture to unrelated views of the same dimensions.
+pub(crate) fn prefer_depth_texture<T>(
+    mut views: impl Iterator<Item = (usize, T)>, stencil_texture: Option<usize>,
+) -> Option<T> {
+    let (first_texture, first_view) = views.next()?;
+    let Some(texture) = stencil_texture.filter(|&texture| texture != first_texture) else {
+        return Some(first_view);
+    };
+    Some(views.find(|(resource, _)| *resource == texture).map_or(first_view, |(_, view)| view))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -136,10 +161,15 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
-/// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
+/// Whether the stand-in was requested. Pipeline creation can check this
+/// before the ray-tracing builder has finished registering its pipelines.
+pub(crate) fn configured() -> bool {
+    set() != Set::Off || specular().is_some()
+}
+
+/// Whether the requested stand-in is active because the title has no BVH.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    configured() && !crate::pipeline::builder_runs()
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -257,7 +287,7 @@ const SOURCE: &str = r#"
 #define PY 90
 #ifdef BOUND
 cbuffer Set : register(b0) {
-    float level; float constant; float strength;
+    float level; float constant;
 };
 #else
 cbuffer Set : register(b0) {
@@ -275,6 +305,7 @@ Texture2D<float> depth : register(t0);
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
+#define POINTS_READY (PX * PY * 3)
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -339,6 +370,8 @@ void place(uint3 at : SV_DispatchThreadID) {
 // One full Wave32 per group across the 160 by 90 point grid.
 [numthreads(32, 1, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
+    // The list that computes the room mean may still be waiting to execute.
+    if (cells[CELLS].a == 0.0) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -365,6 +398,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    // Consumers are separated from the gather by a UAV barrier.
+    if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
 }
 #endif
 
@@ -379,11 +414,16 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float4 room = cells[CELLS];
+    if (room.a == 0.0) return;
+    float3 seen_there = room.rgb;
+    if (points[POINTS_READY].x > 0.0) {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    }
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -402,6 +442,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
+    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
@@ -448,14 +489,16 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 
 #ifdef BOUND
 RWTexture2D<float3> reflected : register(u0);
-[RootSignature("RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)")]
+[RootSignature("RootConstants(num32BitConstants=2, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)")]
 [numthreads(8, 8, 1)]
 void bound_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    float3 found = cells[CELLS].rgb;
-    if (strength > 0.0) {
+    float4 room = cells[CELLS];
+    if (room.a == 0.0) return;
+    float3 found = room.rgb;
+    if (points[POINTS_READY].x > 0.0) {
         uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
         uint at0 = (q.y * PX + q.x) * 3;
         float3 local = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
@@ -489,6 +532,7 @@ uint pack(float3 c) {
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
+    if (constant == 0.0 && (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0)) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
@@ -581,7 +625,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+// Each point is three float4 values, followed by one GPU readiness value.
+const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -659,6 +704,7 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
+        // The readiness values start at zero in fresh committed buffers.
         make(&host.device, |bytes| host.uav_buffer(bytes), bound_asked())
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
@@ -672,10 +718,9 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
-/// Whether the light of a frame has been kept: the estimate has something
-/// to begin with.
-static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Skip recording estimates until there is a producer. The shaders check
+/// whether the GPU has executed it before changing the title's light.
+static KEEP_RECORDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn bound_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -798,7 +843,7 @@ pub(crate) fn note_miss(note: MissNote) {
 /// Apply the upstream PR #124 estimate when the title has no usable depth.
 pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2]) -> bool {
     use AtomicOrdering::Relaxed;
-    if !bound_asked() || !KEPT.load(Relaxed) {
+    if !bound_asked() || !KEEP_RECORDED.load(Relaxed) {
         return false;
     }
     let Some(Specular { share, sky }) = specular() else { return false };
@@ -806,8 +851,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
     let Some((root, pipeline)) = &pass.bound else { return false };
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let gathered = if GATHERED.load(Relaxed) { 1.0_f32 } else { 0.0 };
-    let words = [share.to_bits(), sky.to_bits(), gathered.to_bits()];
+    let words = [share.to_bits(), sky.to_bits()];
     let command = &list.list;
     // SAFETY: the guest dispatch just wrote this UAV. This pipeline declares
     // only the target UAV and the two retained lighting buffers.
@@ -844,7 +888,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         (_, Set::Constant(level), _) => (0.0, level),
     };
     let estimate = role == Role::Miss || constant == 0.0;
-    if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
+    if role != Role::Radiance && estimate && !KEEP_RECORDED.load(Ordering::Relaxed) {
         if role == Role::Miss {
             note_miss(MissNote::NotReady);
         }
@@ -911,15 +955,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let gather = || {
             run(&pass.place, 8, 9, 1);
             run(&pass.gather, 5, 90, 1);
-            if bound_asked() {
-                GATHERED.store(true, Ordering::Relaxed);
-            }
         };
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
-                KEPT.store(true, Ordering::Relaxed);
+                KEEP_RECORDED.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
@@ -942,6 +983,38 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diffuse_output_follows_its_register_when_the_table_order_changes() {
+        let table_uav = |offset, register| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: register,
+            stride: 0,
+            dwords: 8,
+            user_data: 5,
+            slot: 1,
+        };
+        let standard = [table_uav(176, 36), table_uav(184, 32)];
+        let reordered = [table_uav(176, 40), table_uav(184, 36)];
+        assert_eq!(image_binding(Role::Resolve, &standard), Some((1, 176)));
+        assert_eq!(image_binding(Role::Resolve, &reordered), Some((1, 184)));
+        assert_eq!(image_binding(Role::Resolve, &reordered[..1]), None);
+        let ambiguous = [table_uav(176, 36), table_uav(184, 36)];
+        assert_eq!(image_binding(Role::Resolve, &ambiguous), None);
+        assert_eq!(image_binding(Role::Radiance, &[table_uav(16, 45)]), Some((1, 16)));
+    }
+
+    #[test]
+    fn stencil_texture_disambiguates_depth_views() {
+        let views = [(2, (1, 64)), (1, (0, 688))];
+        assert_eq!(prefer_depth_texture(views.into_iter(), Some(1)), Some((0, 688)));
+        assert_eq!(prefer_depth_texture(views.into_iter().rev(), Some(1)), Some((0, 688)));
+        assert_eq!(prefer_depth_texture(views.into_iter(), None), Some((1, 64)));
+        assert_eq!(prefer_depth_texture(views[..1].iter().copied(), Some(1)), Some((1, 64)));
+        assert_eq!(prefer_depth_texture(views[..0].iter().copied(), Some(1)), None);
+    }
 
     #[test]
     fn reflection_without_depth_shader_compiles() {

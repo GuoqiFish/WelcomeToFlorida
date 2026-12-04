@@ -20,6 +20,114 @@
 
 本机 `p2-card-range-accept-20261129-183827-141` 的第 14754 帧有对应的瞄准提示及直射光斑，可用于对照同一地点的受光区域。人物姿态和视角存在差异，以匹配动作和机位的连续帧核对局部亮度及暗部细节。门口曝光用进出门的镜头单独检查。
 
+### 武器柜室内阴影
+
+2026-12-01 用户提供的「在雷奥奈达，公开携带武器可能很危险」提示画面，窗边及左侧受光衣物仍有细节，中央地板和后墙接近全黑。按 8 位实显亮度统计，中央地板中位数为 0，99.91% 的像素不超过 4。后墙中位数为 1.07，95.50% 的像素不超过 8。受光衣物中位数为 151.06。截图启用了插帧，窗口标题显示约 16 基础 FPS 和插帧后的 65 FPS，仅作异常画面的定位。选区坐标及原图校验值见 `repo-baked-material-20261130/weapon-locker-display-reference-20261201.json`。
+
+用独立存档复现窗户、衣架和武器柜的同一机位。在关插帧的固定分辨率下对齐深度、G-buffer 底色、直接与间接光、调色前线性颜色和 DLSS 输入。检查地板和后墙的近黑范围、背光衣物纹理以及受光衣物和窗口高光，保持商店回忆段的独立主机画面参考。
+
+已有的灯光采集可用 `Measure-MaterialInputs.ps1 -LightingSlots -CheckpointSeed <隔离存档目录> -SceneReference <参考图>` 直接从该位置开始。参考图带有当前截图的窗口标题栏时加 `-ReferenceTitlebarPixels 23`。采集等到前台连续匹配两次才回读，并在同一机位间隔至少三秒再取第二组。离线回放中，参考图在缩放、轻微位移和亮度变化后匹配分数为 0.833。完整序章的 46 张其他机位最高为 0.135，低于触发值 0.55。两次模拟回读触发均通过，实际武器柜机位仍待采集。
+
+### 枪店阴影
+
+19:42 的用户实玩截图显示「眼镜」提示。枪店左侧地板选区有 64.67% 的像素为 RGB 全零，99.99% 的像素亮度 ≤4/255。左侧柜台选区有 59.61% 的像素为 RGB 全零，店员面部选区的亮度中位数为 4.25/255，人物受光手臂为 216.70/255。门上窗户选区有 40.61% 的像素亮度 ≥250/255。附近统计为 14.6 基础 FPS、纹理加权占用 6,069 MiB 对准入线 5,390 MiB。日志还记录了关闭 BVH 时主动跳过的光追相关调用。截图启用了帧生成且没有宿主帧号，统计仅用于定位复测。
+
+已复制两份新手动档 `SARC0000/v3` 和 `SARC0011/v1`、自动档 `SARC0015/v63` 与设置。16 个文件的源与副本哈希均一致。优先从第二份手动档重现门窗、旗帜与柜台机位。使用 `Measure-MaterialInputs.ps1 -SceneStages -SceneKind gunshop`，固定 Series S、720p → 1080p DLSS Quality、关闭帧生成。通过窗口和旗帜定位机位，再核对同帧 G-buffer、可用的间接光数据、DLSS 和调色输入输出。现场验收要求连续帧里的地板、店员面部与货架仍可辨认，门口和阳光区仍保留原有反差。采集侧用以往的实机帧核过完整性，枪店机位本身仍待前台复现。证据见 `repo-baked-material-20261130/gun-shop-shadow-20261201/`。
+
+用于看暗部能否恢复的独立对照以 `-SceneShadowFloor 0` 和 `0.4` 运行。两侧使用同一 `C180E0D0` 构建、枪店存档副本及应用管线库，关闭光追、帧生成和 GPU 回读，只切换间接漫反射下限。枪店机位连续匹配至少 12 秒后，用 `Measure-ShadowFloorAB.py --gun-shop` 核对前台状态、3D 实显帧、P95 和启动选项。离线验证确认机位或焦点中断会重计，含失焦样本的计时窗会被拒绝。是否恢复材质以及对门窗高光的影响，以枪店实际运行的连续画面判定。
+
+另建仅含 `SARC0011/v1`、玩家资料和设置的测试种子，10 个文件逐一核对哈希。完整备份仍含两份手动档和较新的自动档，供游戏内选择。日常会话累计记录 4,538 个已用 PSO 键，其中 1,489 个在原来已预热的 3,071 个键之外。已将两个集合合并为 4,560 项，并在隔离副本核对所有 PSO 记录及其引用的着色器。日常记录跨多个场景，尚未归属到枪店某一帧。新增项的 D3D12 管线创建、缓存命中以及游戏实际读档均待实测。见 `gun-shop-manual-slot-receipt.json` 和 `gun-shop-warm-seed-receipt.json`。
+
+这 1,489 个键中，有 418 个完全复用原清单的着色器，其余涉及 1,324 份新增容器。固定本机 Wave32、描述符空槽 999,999 与早期深度选项，`BCACCE7C` 的离线 DXIL 验证通过 1,319 份。修正网格着色器按 PSV0 恢复顶点输出的插值模式后，第 `2745491a48f2c531` 份由拒绝转为通过，原有通过样本均继续通过。该样本有一条日常运行记录的网格／像素管线键。另两份网格程序超出 32 KiB 输出限制，两份计算程序因缺少 Wave32 转译被拒绝。见 `gun-shop-shadow-20261201/extra-shader-translation/mesh-dxil-validation.json` 和 `mesh-pipeline-pairs.json`。[插值声明修正](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1979)
+
+在隔离的 WTF 源码中移植 Foxhound 联编后，两份超限的网格程序与日志记录的像素程序配对，最大输出分别从 35,328 和 33,792 字节降至 29,184 和 28,672 字节。两对和第三对插值修正样本均通过 DXIL 验证，并在 WARP 和本机 RTX 5060 上使用推定的渲染目标格式创建 PSO。随后用日常日志中的四份完整管线记录预热，原诊断构建 `9B15EDCC` 与联编诊断构建 `14E6EF83` 均创建了四份，联编构建记录到上述两份超限程序进入联编路径。从原构建实际生成的缓存取出 DXIL 再验证，仍出现两份输出超限及一份插值冲突。现有预热结果不足以把枪店画面异常归因于这几份管线，仍需确认游戏内调度和实际输出。见 `extra-shader-translation/wtf-linked-rtx5060.log`、`recorded-pso-probe/*/warm.stdout.log` 与 `baseline/dxil-mesh-validation.tsv`。[网格和像素着色器联编](https://github.com/readmet3xt-lab/foxhound/pull/278)
+
+第二份手动档单独复制到隔离的 `data/7952987A` 后可正常加载。角色以 $612 从住处开始，地图上离「查克钓猎」0.13 英里。首轮约 87 秒提交首帧 DLSS 超分，分辨率为 720p → 1080p、Quality、插帧关闭。该轮在到达枪店前触发采集时限，进程正常退出。延长时限后的重复试验走到了枪店入口，店内机位仍未触发同帧回读。门口生成的隔离自动档 `SARC0015/v18` 再次读入时也回到住处。见 `p4-gun-shop-stages-20261201-214115-283`、`p4-gun-shop-stages-20261201-220620-660` 与 `p4-gun-shop-stages-20261201-224214-528` 的启动、路线和前台采集记录。
+
+第 `p4-gun-shop-stages-20261201-232916-967` 轮用 `Replay-GunShopApproach.py` 对齐首次 DLSS 后的输入时序，读档后角色处于不同动作，室内路线已偏离。终止回放后走到街口，隔离进程正常退出，枪店店内仍无回读。采集侧增加 `-ManualSceneArm`，在已确认店内机位时可用隔离目录的新请求触发，继续保留前台、截图、宿主帧号和回读完整性校验。离线测试确认过期请求不触发，新请求可触发且缺少回读时仍判定未完成。见 `replay-gunshop.log`、`test-stop.json` 与 `extra-shader-translation/gunshop-manual-arm-fixture.log`。
+
+用第二份手动档副本重新校验后，`p4-gun-shop-stages-20261202-011834-722` 轮按前台画面从住处出发，绕到枪店正面约 36 英尺处。25 分钟采集时限到达后，隔离进程正常退出，店内回读仍缺。该轮在店门附近写入 `SARC0015/v21`，已另建仅含该自动档、玩家资料和设置的 10 文件副本并校验。见该轮的 `route-inputs.txt`、`test-stop.json` 与 `gun-shop-auto-v21-20261202-receipt.json`。
+
+仅加载 `SARC0015/v21` 仍从住处开始。`p4-gun-shop-stages-20261202-014639-484` 轮沿主路走到枪店并进店，取得旗帜、眼镜架和入口玻璃门同框的正常照明参考。第 31945、32083 帧保留 G-buffer 底色和深度，邻近前一实显帧的地板、左侧货架选区均无全零 RGB，材质纹理可辨。第 37261 帧为不同机位的闲置镜头。三次触发都与前台呈现计数对应，但缺少同帧 DLSS 和调色前后颜色回读。进程正常退出。见 `capture-20261202-014639-424/gunshop-stage-frames.json`、`gunshop-normal-region-control.json` 和 `cue-fixed-view-1.jpg`。
+
+从正常枪店留档提取 31 组输入和最终停留机位。隔离回放使用 `Replay-GunShopApproach.py --cue-plan`，每组输入前检查当前进程和前台状态，并等待两张独立预览同时匹配机位。用留档原帧模拟与采集器相同的 1100 像素宽 JPEG 预览，32 个确认点均有连续两张命中。31 个边缘匹配在偏离路线的 26 张样本中均未误触发。结束闲置镜头的一步用上下黑边和中心画面判断，偏离轮另有 3 个镜头满足该条件，实机回放先确认前一步已在店内。参考帧和阈值见 `repo-baked-material-20261130/gun-shop-approach-cues.json`。枪店暗部和仓库门锁的实机补采仍待完成。
+
+`p4-dg-stages-gunshop-20261203-142354-781` 在浴室第一次转身后仍处于前台。第 4096 帧已对准打开的浴室门，原模板得分为 −0.173。以该帧补充浴室门机位后，归一化预览得分为 0.968，32 张其他机位中的最高分为 0.184。新增可选 `-ReplayGunShop` 在同一隔离存档和采集进程中使用两种机位参考，每步仍要求连续两张预览命中同一参考。回放超时会保留得分最高的一张预览。见 `gun-shop-approach-cues-aligned-20261203.json` 与 `dg-20261202/gunshop-route-alignment-20261203/route-alignment-verification.json`。
+
+`p4-dg-stages-gunshop-20261203-190956-837` 从电视前读档，浴室首个模板的最高分是 0.115。随后按前台预览从客厅、浴室外走廊出门，沿路进入查克钓猎。到店时接近采集时限，门旁绿色招牌、货架商品及人物衣料仍可辨，原故障机位未取得同帧阶段回读，进程正常退出。已归档 34 组实际输入和对应的前台预览，并校验时间与文件哈希。`-ReplayGunShop -GunShopStart television` 可选择这条回放，动作及延迟合计约 297 秒，机位确认另计。见该轮 `manual-route/arrival.jpg`、`television-approach-verification.json` 与 `gun-shop-television-cues-20261203.json`。
+
+`p4-dg-stages-gunshop-20261203-193518-028` 自动确认了电视开局及起身后的两处机位，得分为 0.846 和 0.647。随后同一转向输入停在不同角度，第三处最高分 0.156，回放停止。按前台画面走了另一条路线并进入枪店，门窗、地板和弹药包装可辨。两轮都未触发原黑帧机位的回读，第二轮的最高机位匹配分为 0.344。见 `replay-gunshop.stdout.log`、`replay-unmatched-before-input-4805.jpg` 和 `manual-route/arrival.jpg`。第一轮进店时写入隔离 `SARC0015/v35`，10 个种子文件已核对 SHA-256。见 `gun-shop-entered-auto-v35-20261203-receipt.json`。
+
+`p4-dg-stages-gunshop-20261203-203956-237` 读取 `SARC0015/v35` 后从 Jason 家厨房开始。首个使用 DLSS 的实显帧在 82.37 秒出现，10 秒后的 30 秒静止区间平均 14.33 FPS，一秒峰值 16 FPS，P95 84.00 ms。`p4-dg-stages-gunshop-20261203-204307-035` 改用 `v21` 和电视回放，第三个机位出现不同转向角，随后按前台画面走到住处外门走廊。窗口持续失焦后结束测试。两轮都以 Series S、720p → 1080p DLSS Quality、关闭帧生成运行，进程均正常退出，均未取得枪店黑影的同帧回读。见两轮 `isolated-save-spawn-review.json`。限录一帧的模式现按一个完整回读组验收。缺少 G-buffer 或颜色阶段仍会判定未完成。
+
+原枪店黑帧对应的日常启动记录启用了 4× 帧生成、固定采样器顺序和 80% 的纹理显存准入线。店内正常参考采用隔离诊断构建 `9B15EDCC`，关闭帧生成，该构建不含独立的采样器排序开关。两轮的店内灯具也呈现不同亮度。黑影根因仍需同配置复现并补齐颜色回读。正式帧率验收保持帧生成关闭。
+
+枪店漏采的第 31945、32083、37261 帧各有一次实际 DLSS 求值。旧采集判定读取游戏线程的呈现计数，薄命令列表由后台线程转译，转译可能在该计数推进后才到达颜色阶段。隔离构建 `38B24632` 增加按命令列表建立时的帧号采集，在采样帧读取 G-buffer 前等待已提交列表，并记录同帧 DLSS 求值时的游戏线程计数及跨帧提交。采集模块三项测试通过。见 `queue-stage-capture-tests-20261202.log` 与 `runtime-stage-recording-20261202/engine-sha256.txt`。
+
+两轮住处短测共用 `38B24632`、`SARC0015/v21` 存档副本和暖缓存，均关闭插帧。旧采集在客厅蛇箱镜头三次触发，只有第 3130 帧取齐文件。新采集在浴室门边两次触发，第 3139、3232 帧均保存底色、深度、间接光、DLSS 和调色的回读。DLSS 执行时，游戏线程的帧号已推进到 3140、3233，直接验证了按游戏线程计数采集的漏帧条件。两个采样帧均记录同一个从第 1 帧保留的列表，以及该帧和前一帧累计两次 DLSS 求值，留作核对提交顺序。两轮机位不同，短测仅用于验证采集。
+
+浴室两帧的背光面颊和墙面在 G-buffer、DLSS 输入和 10 位调色输出均未出现 RGB 全零。背光面颊在 DLSS 前已明显偏暗，底色及深度仍保有人物细节。枪店和布莱恩仓库的全黑故障仍需在现场验证。实测记录见 `repo-baked-material-20261130/recording-stage-indoor-ab-20261202.json`。下一次店内或门锁采样加 `-StageRecordingFrames 1`。
+
+按用户提供的枪店黑地板和仓库纯黑锁面增加 `-BlackRegionStage`，用于 `-SceneStages -SceneKind gunshop/keypad -StageRecordingFrames 1`。先确认机位，再触发目标区域近黑且邻区仍有亮度的片段。门锁另检查亮字，近黑锁壳上已有可见按键的镜头继续等待。用原截图、缩放、轻微镜头位移、可见数字以及历史对照共核对 15 个样本。枪店和门锁各做一次离线脚本回放，均跳过正常画面，保存触发时的原 JPEG，并拒绝缺少 GPU 回读的结果。实际故障仍需前台复现。见 `black-region-stage-offline-20261202.json` 与 `black-region-stage-integration-20261202.json`。
+
+`p4-recording-stage-gunshop-1-20261202-114313-636` 用 v21 副本启动，约 84 秒提交首帧 720p → 1080p DLSS Quality，关闭帧生成。本轮在住处之后由玩家接管，采集时限内没有命中枪店黑帧，机位最高匹配分数为 0.332。采集停止后保留隔离窗口，等待玩家正常退出。见 `capture-20261202-114313-584/gunshop-stage-frames.json`。
+
+Foxhound 的 `next` 分支报告同一存档偶发室内无间接光，并记录屏幕辐照度保留、漫反射修正及跳过次数。WTF 已构建隔离诊断版本 `94859829`。它记录首次及采样帧上辐照度保留、漫反射、雾光和反射替代通道的录制结果，区分管线不可用、纹理绑定缺失与尚未录制辐照度，并保存命令列表帧号和当时的游戏线程帧号。诊断模块的六项测试已通过，实际发黑时的读数待验证。[Foxhound 间接光诊断](https://github.com/readmet3xt-lab/foxhound/commit/999c808c28693def5053d31e9be5006cc6b3384d)
+
+已在跑过首个检查点的 `DB0F5E3F` 同源诊断版上接入命令列表帧号、G-buffer、间接漫反射及 DLSS 和调色前后回读。原解码对照为 `A527A147`，仅替换 BC7 字典解码后的诊断版为 `2412F340`。逆光取样改用「九个月前」标题位置匹配。在具有附近前台截帧的三轮历史运行中，均有相邻样本通过相同阈值。两份构建和源码哈希见验证目录 `dg-20261202/stages` 与 `dg-20261202/stages-bc7`。实际发黑的抓帧和实显指标待采。
+
+六份漫反射解析程序中，`cf76630573822d04` 和 `3b4f6eb5edb79848` 的输出寄存器 `u36` 位于表 1 偏移 184。固定偏移 176 会选中它们的 `u40`。候选按程序资源表定位 `u36` 及屏幕辐照度的 `u45`。六份解析程序和一份辐照度程序的绑定回放全部通过，间接光模块八项测试通过。两份变体尚未在已有的已用管线记录中出现，枪店及仓库门锁仍待核对实际调度与连续画面。见 `indirect-program-bindings-20261202/image-binding-replay-20261202.json`。
+
+`Build-Launcher.ps1` 已将当前源码构建为隔离候选 `p34-stage-capture-20261128/runtime-indirect-binding-launcher-20261202/WelcomeToFlorida.exe`，SHA-256 前缀 `735F60F1`，命令行版本检查返回 `victory 0.1.0`。新候选仍待前台帧率和画质验收。
+
+浴室第 3139 和 3232 帧的漫反射补偿分别使 4,343 和 8,240 个原本为零的光照纹素变为非零。补偿后的 720p 缓冲和后续局部光照采样逐像素一致。两帧是照明正常的机位对照。见 `bathroom-indirect-light-chain-20261202.json`。
+
+mandy 记录了模板平面导致间接光补偿缺少深度 SRV 的故障。上述浴室两帧中，`34fb51b8a0312e82` 的 `s0+464` 和 `s0+688` 指向同一张 1280 × 720 深度模板纹理，`s1+64` 另外绑定了一张同尺寸深度纹理。WTF 现在在模板平面触发回退时，优先选同一资源的兼容深度视图。测试覆盖同尺寸候选换序、同资源视图缺失和没有候选，间接光模块九项测试通过。两帧原顺序已先取到正确深度，枪店及仓库门锁发黑时的绑定仍待采集。见 `capture-20261202-112418-976/frame-{3139,3232}-ops.txt` 和 `root-ambient-depth-tests-20261202.log`。[mandy 渲染记录](https://github.com/ProjectLeonida/mandy/blob/main/d3d12/docs/fork-ray-tracing.md#without-rays-the-stand-in-cratesleonida-gpusrcambientrs)
+
+冷缓存记录中的屏幕辐照度管线 `e6d8226a6870f577` 和漫反射解析管线 `34fb51b8a0312e82` 分别在首次绑定后 41.19 秒和 65.96 秒才建成。只有预转译缓存时，差值为 9.84 秒和 18.56 秒。PSO 预热轮中，二者在首次绑定前都已建成。候选在请求间接光补偿时就把这两类管线加入创建时的优先队列，逐帧等待预算和管线键沿用原值。调度及间接光模块共 17 项测试通过。见 `indirect-pipeline-boot-timings-20261202.json` 与 `light-priority-tests-20261202.log`。
+
+带优先队列的发布候选 `p34-stage-capture-20261128/runtime-indirect-priority-launcher-20261202/WelcomeToFlorida.exe` 由 `Build-Launcher.ps1` 构建，SHA-256 前缀 `73857AC9`，版本检查通过。枪店的 `SARC0015/v21` 隔离种子再核对了 10 个文件的 SHA-256。候选的冷启时间、枪店和密码锁画面及关插帧帧率仍待前台验证。
+
+### 傍晚街道阴影
+
+同日用户提供的驾车截图中，左侧路缘选区有 60.23% 的像素为 RGB 全零，右前方路面有 97.58% 的像素亮度不超过 8/255。车尾与路口铺地仍可辨认。标题栏在该画面显示 9 FPS、115.2 ms 和约 9,844 次绘制，叠加层显示 GPU 利用率 99%。这些值是截图瞬时读数。原图校验值与选区见 `repo-baked-material-20261130/dusk-street-display-reference-20261201.json`。
+
+该街景单独按相同路口、行驶方向和游戏时刻做回归，核对背光路缘、路面和立面，保留傍晚天空色调。灯光采集加 `-SceneKind street` 后使用上方固定建筑和树线识别机位。把参考画面下部替换后，缩放、位移和亮度扰动的样本匹配分数为 0.721，50 张其他机位最高为 0.120。街景帧率仍需用关闭回读和插帧的连续运行采集。
+
+关闭帧生成的 `p4-brian-workshop-repro-20261201-182006-860` 中，18:38:30 和 18:39:30 开始的两个 60 秒前台城区片段实显分别为 7.93 与 8.73 FPS，P95 为 183.45 与 184.13 ms。对应宿主 GPU 等待中位数为 59.6 与 73.5 ms，纹理无准入余量的采样为 10/11 与 5/11。这段为实玩取样，另有早段菜单样本，均不计固定路线验收。日志开始时主视图堆的常驻槽位上限为 737,855。该轮还实际出现动态表分配失败，需靠绘制与视图绑定复核路面。见该运行目录的 `city-memory-and-rendering.json`。[同类路面报告](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/3688)
+
+城区日志中动态描述符查找计时包含多条录制线程的锁等待，个别五秒窗口每帧合计 45.8–64.2 ms。候选用位图按 64 槽跳过已占用区间，保留游标顺序、槽容量及已有的失败缓存。离线随机用例核对分配位置及重复和部分归还，结果与旧逐槽查找一致。6 次交错运行的合成比较中，半满 40,000 次操作中位数为旧版 4.50 ms、新版 1.13 ms，碎片化 8,000 次为 198.40 和 13.84 ms，两侧分配位置摘要与拒绝次数一致。Windows GPU crate 的分配与归还回归通过。发布候选 `B4AC1FF0` 已在独立目录构建。它与 `BCACCE7C` 在同一暖缓存均识别 `f14059ea3208e503` 下的 3,071 条记录，按实际启动器日志还原的关插帧配置也识别同一指纹。实机帧率和光影仍需复测。见 `repo-baked-material-20261130/dynamic-descriptor-allocator-20261201/` 的 `allocator-comparison.log` 与三个缓存核验日志。
+
+回写分派候选 `VICTORY_LAND_JOB_SCALE=1` 默认关闭。固定同一配置时按工作线程数合并回写任务，保留每个 64 KiB 块内的回写顺序。用本机编译的调度代码验证 16 MiB 连续区域，4 个工作线程时任务数从 64 降至 8。同一块内有重叠写入、稀疏区域、小任务和空输入的顺序与覆盖检查均通过。Windows `victory-gpu` 编译检查通过。正式对照需采集回写合并耗时、实显 P95 和纹理是否完整，任务数变化仅用于检验分派。见 `repo-baked-material-20261130/relay-job-scaling-20261201/`。[cool_fox 回写分批](https://github.com/DoubleGhosty/cool_fox/pull/195)
+
+### 剧情交互物体发黑
+
+用户报告路面和剧情中的密码锁也会变黑。密码锁优先按可操作性验收，在同一任务、同一镜头比较进入交互前、进入交互后和操作期间的连续帧。锁面、数字或按键及当前选择状态须可辨认。诊断先对齐锁的绘制、纹理绑定及 mip、底色、自发光和独立的交互层，再核对光照与调色前输出。用户已定位到「给布莱恩收租」，即闯入作坊取走邮票并送到布莱恩房子的任务段。密码锁发黑目前为用户实玩报告。已从日常存档目录建立独立副本，逐文件校验副本与源文件哈希一致，从副本进入后可见夜间酒吧和该处环境材质，读取界面列出「整装待发」自动档及「垂钓」手动档。当前尚无两处门锁的同帧回读。作坊后门与布莱恩仓库的密码锁分别采集，避免把门锁是否在当前任务阶段可交互与数字是否正常绘制混在一起。原存档与设置目录内纳入副本的 13 个文件已在试跑期间复核，哈希均与取样前一致。[任务实玩机位](https://www.gta6heists.com/missions/collect-brians-rent)
+
+已采到的序章门外路面第 16748 帧，阴影与日照路面的 DLSS 输入线性亮度中位数分别为 0.183 和 4.537，最终 10 位输出为 130 和 954。背光区的间接光输入并未清零。该结果把这处路面的暗部反差定位到超分之前。用户报告的纯黑路面和密码锁仍各需取得对应场景的阶段回读。锁具验收还要实际完成交互并确认剧情继续推进。
+
+本机副本试跑 `p4-brian-workshop-repro-20261201-182006-860` 使用 `2D030025`、Series S、720p → 1080p DLSS Quality、固定采样器顺序和关闭帧生成。用户确认本轮遇到的一处密码锁正常显示，未发黑，另一处尚无确认。暂按间歇问题保留。保留第 10812、10819、10826 帧前台画面和本轮配置，见该目录的 `brian-workshop-reference.json`。
+
+Windows 独立启动器默认项已对齐此轮的静态采样器顺序、无边框 1080p、2 GiB 渲染目标预留与提交设置。使用 `Build-Launcher.ps1` 构建的发布版前缀为 `BCACCE7C`，9 项启动器单元测试通过。独立暖缓存副本在同一管线指纹 `f14059ea3208e503` 下已识别 3,071 条准备记录。用户原有的 4× 插帧选择仍由启动器读取，正式对照需在该配置关闭帧生成。新发布版尚未重跑两处门锁。缓存验证信息见 `repo-baked-material-20261130/launcher-ordered-cache-check-20261201/verified.json`。
+
+18:43 起的日常新实例已核对实际进程和二进制哈希，与 `Build-Launcher.ps1` 新产物一致。启动日志记录固定静态采样器顺序，渲染日志确认 DLSS Quality 1280 × 720 输入和 1920 × 1080 输出。该实例读取日常缓存，开启了 4× 帧生成，纹理准入比例为启动器插帧配置的 80%。详见 `repo-baked-material-20261130/launcher-ordered-cache-check-20261201/live-launcher-104354.json`。独立的关闭帧生成配置已备好，按相同设置 XML 和暖缓存核对文件哈希。
+
+18:57 用户截图在该新实例中复现布莱恩仓库密码锁发黑。锁面内 76,230 个像素中，68.76% 为 RGB 全零，三个通道的最大值均为 2/255。相邻蓝墙与手部的亮度中位数分别约 27 和 107，便笺文字可见。截图导出时间和附近一条宿主统计相差不到 0.3 秒，该统计为 19.4 基础 FPS、约每帧 153 个无宿主管线的操作，待建计数为 0。纹理流送受 80% 显存准入线限制，同一统计的立即到期槽数为 0。截图没有宿主帧号，仍需在同帧材料和光照回读确认黑锁来源。证据见 `repo-baked-material-20261130/brian-lockup-black-20261201/lockup-black-reference.json`。
+
+按两张用户截图导出时间前后各 10 秒的日志重算准入余量。若在相同的加权占用和 DXGI 预算下将比例设为 90%，仓库锁附近三次采样均有余量，最近一次为 351 MiB。枪店附近四次中有两次有余量，最接近截图的一次仍超出约 6 MiB。两张截图都缺少帧号，以上用于设计分场景的预算对照。见 `dg-20261202/shadow-stage-verification/gunshop-keypad-admission-20261203.json`。
+
+任务期间无法手动存档。已复制 18:48:24 的 `SARC0015/v48` 自动存档及设置，逐文件核对拷贝期间源内容稳定，等前台可用后从副本重走。仓库锁探针按锁边与门框识别镜头，连续两次前台命中后采集光照和材质。已有原图缩放、轻微位移与合成可见按键样本的最低匹配为 0.612，83 张历史其他画面的最高匹配为 0.108，触发值 0.55。需要同一位置的实显与同帧回读验证。独立启动器对照已经改用这份 v48 副本。关闭帧生成侧按目标配置验收。若表现有差异，再用相同缓存和存档单独切换 80% 与 90% 的纹理准入线，区分预算和帧生成的影响。VIctory-NVIDIA #1269 另记录过数字可见但选中高亮丢失，因此验收同时检查按键与选中状态。[上游密码锁报告](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/1269)
+
+仓库锁另接好了 `Measure-MaterialInputs.ps1 -KeypadStages`。它使用已有的隔离诊断构建 `9B15EDCC`，核对同一宿主帧的绘制报告、G-buffer 底色与深度、DLSS 输入输出和调色输入输出。前台机位命中后最多抓三帧，至少两帧须满足数据完整与前台呈现检查。用以往同机的三帧诊断回放核验时，第 2412 和 2518 帧通过，第 2496 帧虽有 DLSS 输入输出，却缺调色输入输出，已被判为不完整。实际仓库锁仍待前台重走，性能验收使用发布构建。见 `repo-baked-material-20261130/brian-lockup-black-20261201/keypad-stage-offline-check.json`。
+
+定位截图同一实例里两条启动时的转译拒绝。从本机管线簿提取原容器，每个程序均有一条已记录的早期管线键。固定 Wave32 和 NVIDIA 视图上限 999,999，当前默认路径拒绝两条。当前宽波路径让 `a10179ab7eda0dc3` 生成并通过 DXIL 验证。Foxhound 将它标为透射体积光的 VolumePortalsOnly 程序。早期 cool_fox 配对路径让 `6b82bc7d22016cb5` 生成并通过 DXIL 验证。两份有效 DXIL 在本机 WARP 创建 PSO 都返回参数错误。这些记录只验证了离线转译及早期清单，没有锁面的实际 dispatch 或写入记录。保持同机位的材质、发光与调色前回读为主要定位手段。见 `repo-baked-material-20261130/brian-lockup-black-20261201/shader-check`。[Foxhound 的着色器归属和路径](https://github.com/readmet3xt-lab/foxhound/blob/6b11b9e8a8bdbe9b26200f858d539b56bb28ead1/crates/victory-shader/src/emit/mod.rs#L695)
+
+### 线性颜色目标回写
+
+WTF 的纹理回写此前按水面计算纹理的尺寸与格式匹配。新增实验开关 `VICTORY_LINEAR_TARGET_BACK=1`，对单采样、单 mip、单层且宿主格式与客体一致的二维线性颜色目标，记录 GPU 写入后复用现有回写队列。GPU 完成后按客体行距回写。开关默认关闭。Mandy 在 RTX 5070 上确认此类缺失可导致游戏保存全黑照片。[Mandy #2915](https://github.com/ProjectLeonida/mandy/pull/2915)
+
+本机 WARP 使用 13 × 5 RGBA8 目标。原实现执行清屏后，客体内存仍是预填值。候选的清屏、纹理复制和 4× MSAA 解析用例均逐像素匹配预期，覆盖 `0x1` 与 `0x100` 两种线性布局。行间填充与平铺目标的内存保持原值。开启和关闭开关的命令列表回归、关闭 D3D12 调试层的复测、26 项资源回归以及回写分配失效测试均通过。采集见 `dg-20261202/linear-target-back-20261203/`。实际门锁是否读取这种纹理以及回写对固定路线帧时间的影响仍待现场确认。
+
 ### 已有实机记录
 
 2026-11-28 的 2 GiB 渲染目标预留试验已走到首个检查点并正常退出。室外样本为显示帧 19558 至 19941 前，41.25 秒内有 381 个前台 3D 帧，平均 9.24 FPS，P50 为 103.90 ms，P95 为 136.19 ms。同区间 383 次宿主提交对应 383 次 DLSS 求值计数增量。计数可跨提交边界，逐帧输出归属待核。室外 16 次整卡 GPU 利用率采样的中位数为 100%，全程整卡显存峰值为 7832 MiB（7.65 GiB）。
@@ -66,6 +174,18 @@ RTX 5060 Laptop 的独立 D3D12 对照中，间接光汇聚的 8×2 线程组每
 
 同源引擎的开场短测在同一监舍窗前机位采到两段有效前台画面。复查开启的第 3101 帧至第 3524 帧前为 14.79 FPS、P95 100.01 ms。关闭的第 4018 帧至第 4448 帧前为 18.06 FPS、P95 66.97 ms。测量时系统可用物理内存中位数分别为 813 和 3211 MiB，整段还存在启动负荷和播放时序差异，因此需要反序复测。两轮均未走到已知彩块镜头，关闭窗口后均因退出超时终止。完整路线对照开启纹理日志，记录因早先 GPU 写入而跳过的上传。见 `dxgi-immediate-20261129/prelude-recheck-opening-metrics.json`。
 
+#### 12 月 2 日上游复核
+
+- PortWatch VI 在北京时间 19:28 的索引中列出 45 个跟踪项目，Lab 有 19 种构建。用索引发现项目，再到各项目的仓库核对提交、版本和测试条件。Lab 的参考输出为 1440p 超分至 4K，WTF 的固定路线使用 720p 渲染、DLSS Quality 输出 1080p、关闭帧生成。[PortWatch 项目数据](https://portwatch-vi.xyz/data/tracker.json) · [Lab 数据](https://portwatch-vi.xyz/data/community.json)
+- mandy 主线 `9b4d7189` 已合入独立运行的 ABBA 对照。脚本按顺序验证暖缓存、可执行文件和实际设置，再汇总合格运行。其 Windows D3D12 路径可单独试验 Series S、DLSS Quality、关闭帧生成及开启硬件光追。维护者在 RTX 4060 Ti 16 GB 上用 Series X、游戏原生超分和 1440p 输出报告同机位约 16–18 基础 FPS。[ABBA 对照](https://github.com/ProjectLeonida/mandy/pull/2804) · [mandy 配置与测量](https://github.com/ProjectLeonida/mandy)
+- NVIctory 主线为 `2430fb03`。其 `b1c8ac26` 在开启光追的路径上按命令列表处理着色器缺页，预取相邻 BVH 页并回收旧页。维护者在 RTX 5060 Ti 16 GB 的 Series X 餐厅测试中报告黑墙和剪影改善，README 的 1080p 成绩为 6.13 FPS。WTF 的枪店、布莱恩作坊和开场暗部样本均为 `VICTORY_BVH_BUILDER=0`，渲染日志未出现该类缺页警告。这一提交适用于光追开启组的驻留对照，当前暗部仍需要同帧检查漫反射和材质输出。[缺页修正与测试](https://github.com/n-romanovich/NVIctory/commit/b1c8ac26998210ad0a21b4ee5aa7973c285781a8) · [上游性能记录](https://github.com/n-romanovich/NVIctory#benchmarks)
+- XCL 合入 HLSL 和直接 DXIL 的 8／16 位全局及平坦加载修正，可作为 Wave32 转译输出的独立对照。VIctory-xmem 的回写优化依赖 Linux AMD RADV 对客体内存的直映，可用于比较回写分区和等待来源。[XCL #3607](https://github.com/xcl-dev/xcl/pull/3607) · [VIctory-xmem 实现](https://github.com/lobomfz/VIctory-xmem)
+- DoubleGhosty 的 cool_fox 正式版 `v2026.12.01.01` 和主线均为 `75b15682`，比此前核对的 `164e130f` 多 22 次提交。描述符复用、GPU 页映射合并和回写分批可针对本机提交耗时做对照。可选的 `VICTORY_AMBIENT_CLEAN=1` 用估算光照替换近景人物上的旧探针残留，仍需核对正常室内暗部是否保留。跳过绘制的开关仅用于排查 CPU 开销。[正式版](https://github.com/DoubleGhosty/cool_fox/releases/tag/v2026.12.01.01) · [近景探针修正](https://github.com/DoubleGhosty/cool_fox/commit/b0906d48209a1a1abda57a9356e21df8ee78ac12)
+- Foxhound 主线为 `7dbcdcb1`，`v0.8.3.3` 和 `next` 为 `a3a85123`。这轮发布主要调整启动器，并在试跑卡住后撤下 1920 × 1200 输出选项。`v0.8.3` 的纹理和内存改动在上游 12 GB 显卡的短驾驶测试中将中位帧率从 19.9 提高到 25.1 FPS。WTF 已有 `VICTORY_KEEP_SHOWN` 开关，纹理队列快照和驻留策略仍需按 8 GB 显卡的实显、纹理恢复时间和显存预算分别比较。跳过只读页的回读在上游室内测试中减少约 10 ms 的逐帧等待，也可与 WTF 的现有回写耗时对照。[正式版](https://github.com/readmet3xt-lab/foxhound/releases/tag/v0.8.3.3) · [纹理默认设置](https://github.com/readmet3xt-lab/foxhound/commit/2f1fb79bae018e60be59724cbac233ee41502c25)
+- Foxhound v0.8.3 的实验硬件光追在有效 TLAS 绑定时，以内联 DXR 查询处理选定的阴影射线程序。该路径会改变着色器缓存指纹。发布说明只确认自动测试，实玩阴影及帧率仍需验证。该功能可作为 WTF 的阴影和 TLAS 驻留对照。[阴影查询实现](https://github.com/readmet3xt-lab/foxhound/commit/9280e07e2b37e5979ee549c5b18f2ed0cc0910cb)
+- Kelvaroq 远端迁至 `stellarr-studio/kelvaroq`，正式版仍为 `v0.2.0`。主线 `dfc39e1a` 比该版新增 16 次提交，差异仅涉及文档、问题模板和 README 图片。[正式版](https://github.com/stellarr-studio/kelvaroq/releases/tag/v0.2.0) · [提交对照](https://github.com/stellarr-studio/kelvaroq/compare/v0.2.0...dfc39e1aac7dfd9bbacfecf363ac610af5815380)
+- GitHub 对 VIctory-NVIDIA 和 VIctory-fork 的主线请求均返回 451，并指向 12 月 1 日的 DMCA 通知。VIctory-NVIDIA 的上一份已核对记录为 `e1251c31` 和 `v2026.11.30.03`。[VIctory-NVIDIA 通知](https://github.com/github/dmca/blob/master/2026/12/2026-12-01-take-two-2.md) · [VIctory-fork 通知](https://github.com/github/dmca/blob/master/2026/12/2026-12-01-take-two-8.md)
+
 #### VIctory-NVIDIA 性能与画质对照
 
 2026 年 11 月 30 日核对，最新正式版 `v2026.11.29.05` 和远端 `main` 均指向 `41adb551`。上游默认在已用管线清单少于 1,000 条时改为全量预热，防止前一轮停在菜单或崩溃导致大批 PSO 留到游戏中编译。本机暖缓存已预建固定路线的 3,047 条管线，短清单修正主要用于首次启动和失败后重试。发布说明报告小幅稳态提速，涉及纹理写监视、CPU 侧副本刷新和描述符批处理。[正式发布](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/tag/v2026.11.29.05) · [预热提交](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/32b386699ed2d171fd98cfe6db530d1f7779430c)
@@ -89,6 +209,16 @@ WTF 已适配 #2795。纹理刷新直接询问是否有新写入，仍使用原�
 从两轮暖缓存开场日志提取的 2,297 份首次绑定着色器，在相同 Wave32 配置下均成功转译。切换固定循环分析后，只有上述三份 BRDF 着色器的转译结果有所不同。两轮实显采集均无断档，餐厅窗口内宿主提交分别为 22.00 和 18.12 FPS，与实显差异方向一致。复测应检查三份查找表的绘制频次、后续场景的 GPU 耗时与纹理流送，证据见 `repo-brdf-loops-20261130/brdf-opening-modules.txt`。
 
 已适配 #3840 的纹理上传修正。上传时读取的描述符版本随提交回调和纹理工作线程回调一起保留。标题重写同一位置后，旧上传的完成通知不能把替换后的描述符标成已上传。3 项延迟发布测试通过，覆盖宿主槽为空及已有替换记录的情况。人物和货架重新入镜后的实显画面待同路线复测。[纹理描述符发布修正](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/3840)
+
+BC7 字典索引现按原顺序读取 32 个索引槽。合成 BCPack 数据经完整解码后，旧版的首项像素索引错移一位，修正后首项与后续字典项逐像素通过，格式库共 42 项通过、5 项基准或外部数据测试跳过。由 `Build-Launcher.ps1` 构建的 `4C6EFAD0` 已运行预热缓存检查，指纹 `75c7a5c67eb1aa7a` 下固定路线的 3,071 条 PSO 全部有就绪记录。游戏内花屏和错色改善待同机位验证。[mandy BC7 对照](https://github.com/ProjectLeonida/mandy/commit/b589e0fe0b627cb39402c30d60a7b17da66e8023)
+
+同源检查点轮的纹理队列采样峰值为 22 个槽已部分上传，另有最多 856 个槽在等待内存映射。Foxhound 用较低但完整的 mip 避免读取尚未映射的细节层。WTF 的后续验证须对齐所采槽实际可用的字节范围、上传完成时刻与机位画面，检查高精度 mip 后续能否发布。[Foxhound 部分映射纹理修正](https://github.com/readmet3xt-lab/foxhound/commit/8c21d069a95b176daaaeccad8f7ce4aef567a6ec)
+
+纹理队列在识别到同一纹理已有匹配数据时，也把新 mip 视图交给现有的完成后发布路径。匹配检查可能读取较早提交所记录的数据状态，当时 GPU 仍可能在执行上传。D3D12 WARP 对照经由游戏的描述符和纹理队列接口更新同一槽。旧版在录制期间就写入了新视图，修正版在提交完成前继续显示原 mip，完成后发布新视图。共五项相关回归通过，覆盖旧描述符替换保护及显存预算用尽的上传路径。见 `dg-20261202/mip-order-test`。根目录 `Build-Launcher.ps1` 已构建包含 BC7 和 mip 修正的候选 `7A12EC13`，见 `dg-20261202/mip-launcher/build-receipt.json`。正式路线和场景画质另行验收。
+
+逆光短测的 PNG 名额现在从首个前台 DLSS 3D 呈现开始使用，启动期间继续记录呈现时间和滚动预览。离线检查覆盖失败呈现、后台呈现、无 draw、无帧标记和未写完的记录。在三轮实测归档中均找到了正确的开始帧，历史逆光样本第 2324、2336、2352、2369 帧均有对应的前台 DLSS 呈现记录。
+
+BC7 修正版 `2412F340` 在逆光短测中取得第 2511 帧的完整回读。两个人物的深度为低细节轮廓，脸部选区的 G-buffer 底色各只有 1 和 2 种 RGB。对应命令记录中，125 次绘制或调度因宿主 PSO 尚未就绪而跳过，涉及 68 条管线，均已列入暖缓存路线清单。间接光校正使 348,089 个原来为零的纹素变为非零，1080p DLSS 输出与调色输入的 RGB 逐位一致。该帧说明低细节问题已经出现在超分之前，单帧记录尚不能把人物缺件归到某条管线。另一计划取样未触发，隔离进程正常退出。见 `capture-20261202-214131-050/backlit-pixel-evidence.json` 和 `backlit-pso-evidence.json`，前台帧见 `p4-dg-stages-backlit-20261202-214131-569/desktop/2136507998654-2511.png`。
 
 晚间以 `40a44728` 为基线的隔离构建 `29ED0618` 使用候选暖缓存跑到首次检查点。固定路线从开场近景至写入新存档共 868.41 秒，诊断平均为 16.94 FPS，一秒峰值 32 FPS，P50 为 50.12 ms，P95 为 99.95 ms。抓捕后至检查点前有 72 个后台显示帧，整段需复跑才能计入前台验收。室外步行样本为第 15198 帧至第 15581 帧前，36.12 秒全程前台，平均 10.60 FPS，P95 为 117.07 ms。该段纹理队列仍持续报显存不足，新纹理处于等待状态。SARC0015/v2 新写入后 10 秒内记录 298 个前台 3D 帧，随后以代码 0 正常退出。显卡和 Windows 事件日志均未记录设备丢失、驱动重置或分配失败。
 
@@ -256,6 +386,36 @@ RTX 5060 Laptop（621.01）实测 D3D12 `OPTIONS5` 返回 DXR 1.2，并能取得
 
 核对发现，上游 `warm` 会补入启动器默认环境，直接 `run` 原先没有这一步。隔离候选让两处复用同一默认值，明确采用 Series S、关闭帧生成并保留面部处理着色器。两份暖缓存的清单只差硬件光追开关。3,121 条 PSO 引用的 3,025 份着色器已打包供 CPU 单线程预转译。CPU 路径使用已测的 Wave32 和描述符上限 999,999，无需打开 D3D12 设备。驱动实际复用率以预热日志为准。
 
+进一步按程序用途核对，七份 `CS_TraceShadowRays` 变体中，四份完整转译并在 RTX 5060 Laptop 上成功创建 D3D12 计算管线。两份因同一个循环内含两次节点相交而未转成 `RayQuery`，一份因跨 lane 读取掩码被拒绝。后三份均不在原无光追路线的 3,071 条预热清单内，需要在光追实显轮记录首次绑定，核实对应变体是否会影响阴影机位。见 `hardware-dxr-capability-20261201/ray-rtx-shadow-pso-debug.log`、`ray-shader-gaps.json`。
+
+新隔离引擎 SHA-256 前缀为 `995177C1`。关闭光追侧的 CPU 预转译首轮 77 秒写入 3,024 份，第二轮约 1 秒确认 3,024 份磁盘命中。唯一拒绝为 `dbdbf36298727135`。开启光追侧已经用 `68AF5E89` 开始实际驱动预热，3,121 条候选中 491 条重复、1 条没有宿主管线、其余 2,630 条进入创建队列。场景和帧率对照使用统一默认值的 `995177C1`，并在运行前核验宿主库复用。见两侧的 `cpu-dxil-*.json` 和 `warm-*.log`。
+
+关闭光追侧的 `995177C1` 打开本机 D3D12 设备后，命中全部 3,024 份 CPU 预转译缓存，未重新转译着色器。扫描及生成 PSO 缓存键用时 4.3 秒，驱动创建 2,630 条管线另行计时。见 `hardware-dxr-capability-20261201/mode-0/warm-20261201-155259-300.log`。
+
+开启光追侧的驱动预热报告 2,000／2,630 条进度。日常实例启动后，系统提交余量最低采到 873 MiB。本轮主动停止两个后台预热进程，日常实例继续运行。共享宿主库尚未落盘，两侧着色器缓存保留。后续按 384 条分批预热，每批提交宿主库后再次核对就绪项，批次间检查日常实例。短实显对照另收集射线调度、TLAS 未命中、BLAS 驻留和驱逐，以及未完整转译的阴影管线是否绑定。
+
+开启光追侧用同一诊断引擎做 CPU 缓存复核，4 秒命中全部 3,024 份可转译着色器。把 64 份射线程序与无光追完整路线的首次绑定对齐，找到 13 份，均在首次 DLSS 后约 0.21 秒绑定。包括阴影 `559d9f0184e15fe3`、屏幕探针 `f22a76fcb967ee59`、两份辐照度缓存、主探针和反射，13 份的离线遍历均能完整转译。三份未完整转译的阴影变体在该轮未记录绑定。第 2377 帧的前台画面已进入监舍玻璃近景。下一轮从开场就记录这些程序和 TLAS 命中，确认硬件光追实际参与。见 `hardware-dxr-capability-20261201/baseline-ray-shader-first-binds.json`、`mode-1/cpu-dxil-20261201-161257-902.json`。
+
+取两次开场从启动至首次 DLSS 后 40 秒的着色器绑定，按阶段和哈希回查完整路线清单，匹配 2,138 条 PSO。加入已知的 64 条射线 PSO 后，开场优先清单为 2,189 条。两轮另有 344／346 个着色器组合只在全量管线簿中有匹配，首次绑定也可能发生在实际 draw 或 dispatch 前。短对照启动后仍须检查待建及跳过计数。两侧可先用 `Warm-UpstreamDXR.ps1 -Hardware 0/1 -Step opening` 分批保存同一份清单，短对照核对列表哈希。完整路线仍走 `-Step warm` 验证全部 3,121 条，同一宿主库可继续准备剩余项。见 `hardware-dxr-capability-20261201/opening-prewarm-counts.json`。
+
+恢复预热时发现上游 `warm --used` 用旧目录检查共享库，而运行时已按显卡子目录保存。关闭光追侧首批 512 条 PSO 实际写入本机适配器目录，但旧检查让第二批再次处理同一批。隔离脚本按本机 PCI ID 找到适配器库，在预热进程运行期间临时为旧检查建立硬链接，退出后移除。续跑时已识别 748 个候选键的完成记录，包含映射到同一宿主管线的键。
+
+开场第一轮关光追在第 2125 到 2126 帧之间停顿 9.217 秒。期间 `fd08d25a8c755b78`／`11f05e25425baf60` 的场景管线最长等待 7.832 秒。根据实际等待和跳过记录补进 37 个候选键后，关光追重测的餐厅 8 秒前台窗达到 18.00 FPS，P95 99.89 ms，早段仍有一处约 3.33 秒的间隔。两轮均关闭插帧，使用 720p → 1080p DLSS Quality。见 `p4-upstream-dxr-opening-0-20261201-173807-996/opening-metrics.json` 和 `p4-upstream-dxr-opening-0-20261201-174753-288/opening-metrics.json`。
+
+开启光追轮实际构建了 TLAS 并调度了转译后的硬件射线程序。首次报告命中的样本为累计 190 次命中、157 次未命中，晚于首次 DLSS 约 12.1 秒。这轮前 37 秒只有 9 个符合条件的前台 3D 帧，图像未覆盖可比餐厅镜头。多个场景管线等待达到 10 秒，日志在第 2107 帧记录 1,163 次绘制因管线未就绪而跳过。正常退出后，管线库写下 274 个开场清单外的使用键。合并开关两轮后新增 319 个，其中 240 个有管线记录，已合入开场 2,466 项与完整路线 3,357 项清单。另 79 个在两轮保存的管线簿中都无记录。初测不能用于判断暖缓存的光追帧率或亮度收益。见 `p4-upstream-dxr-opening-1-20261201-174515-848/opening-metrics.json` 及 `hardware-dxr-capability-20261201/opening-runtime-used-v3.json`。
+
+第三轮两侧按同一清单校验 2,465 个已就绪管线键，另有 1 个键对应的着色器仍无法转译。关闭／开启光追侧分别在 83.36／88.36 秒首次记录 DLSS。此后各取 37 秒，在相同 720p → 1080p DLSS Quality 和关闭帧生成的设置下测得 15.30／0.27 前台 3D FPS、P95 为 116.40／10,467.47 ms。关闭侧匹配逆光及餐厅镜头，分别为 15.33 和 17.13 FPS。开启侧已报告 373 次累计 TLAS 查找命中，仍未捕获匹配镜头。两侧正常退出且无驱动重置，关闭侧进入后续镜头时出现两条短暂无响应报告，日志同时记录多条新管线等待。开启侧的这轮开场性能未达到 15–20 FPS，暗部改善无配对画面可评估。见 `hardware-dxr-capability-20261201/opening-dxr-matched-v3.json`。
+
+上游 `e1251c31` 在硬件光追管理器初始化后，默认停用原有的间接光估算，判断条件未检查对应场景的 TLAS 是否可用。因此默认 A/B 的画面变化也包括间接光路径切换。隔离采集可加 `-UpstreamLighting game`，两侧都关闭估算间接光、雾光和反射估算，单独核对硬件光追。另有 `-UpstreamLighting band`，开启光追时把间接光限制在当前估算的 0.7–1.5 倍，保留范围内的游戏光照，用于对照 TLAS 漏失期间的过暗。采集日志含硬件射线调度、TLAS 命中和间接光估算记录。默认两侧、原始灯光两侧和限制范围三组比较均有配置检查。[上游光照逻辑](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/e1251c31/crates/victory-gpu/src/ambient.rs)
+
+同一 `995177C1` 的五次 CPU 测试全部命中 3,024 份着色器，没有重新转译或打开 D3D12 设备。上述灯光对照可沿用相应光追模式的着色器缓存。GPU 管线复用、暗部细节和帧率仍按实显测量。见 `hardware-dxr-capability-20261201/mode-*/light-cache-*.log`。
+
+对照报告按日志时间把 TLAS 查找计数对齐到首次 DLSS，保留首次可见命中样本和已记录的构建、几何重映射数据。上游的命中和漏失是对非零客体地址的累计查找次数。找不到对应结构时会绑定空 TLAS，查找命中也只说明找到了结构地址。两者还需和射线实际调度及同机位暗部对照。报告用已有完整路线和含错序日志的模拟样本核验通过。上游 #4337 另修正 TLAS 提交时可能引用尚未提交构建的 BLAS，补丁已核对可应用于隔离诊断源码，尚需本机单变量验证。[提交顺序修正](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/4337)
+
+提交顺序候选位于独立源码目录 `D:/GTAVI/Florida-render-validation/dxr-submit-order-4337-20261201`，与基线 `995177C1` 相比只增加 `8717169a` 的两文件改动。离线 `cargo check` 用时 2 分 46 秒，完整诊断构建用时 15 分 51 秒。独立候选引擎 SHA-256 前缀 `417CDFFF`，命令行验证通过。开启光追侧的 CPU 扫描 7 秒命中同一批 3,024 份已转译着色器。补丁把单个 TLAS 缓冲区下限设为 4 MiB，实机对照须核对显存、驱动稳定性和阴影细节。候选预热使用 `Warm-UpstreamDXR.ps1 -Hardware 1 -Step opening -OrderFix`，实显使用 `Measure-ToneLutDisplay.ps1 -Current -UpstreamDXR 1 -UpstreamOrderFix`。基线和候选均开启硬件光追，使用同一照明设置。证据见 `hardware-dxr-capability-20261201/submit-order-4337-build.log` 和 `mode-1/cpu-dxil-20261201-171540-126.json`。
+
+提交顺序候选 417CDFFF 与开启光追基线使用相同的 2,465 个已就绪键，关闭插帧。首次 DLSS 后 37 秒的前台 3D 帧率由 0.27 变为 0.68 FPS，P95 分别为 10,467.47 和 7,900.74 ms。候选较晚的时段恢复部分出帧，首次 DLSS 后第 90 至 105 秒取得 122 个前台 3D 帧，平均 8.13 FPS，P95 349.92 ms。同期原构建只取得 3 帧。宿主日志单个短窗口曾报告 16.6 FPS，两侧当时的画面进度不同。晚段实显见 `hardware-dxr-capability-20261201/opening-dxr-v3-late-performance.json`。整卡显存峰值 7,424 MiB，候选正常退出，稳定性查询为空，未获取匹配的逆光和餐厅画面。见 `hardware-dxr-capability-20261201/opening-dxr-order-matched-v3.json`。
+
 已有的无光追完整路线有 160 条进程 DXGI 本地预算采样，预算余量中位数为 -13.5 MiB。固定室外步行段的七条采样中位数为 47 MiB，最低为 -6 MiB。上游 DXR 以本地预算的 10% 作为 BLAS 管理额度，仅按该路线同期预算折算即约 683–695 MiB。额度是管理目标，实际占用还取决于几何、TLAS 及暂存。复测须同步核对实际 BLAS 驱逐和纹理缺失。见 `hardware-dxr-capability-20261201/baseline-dxgi-headroom.json`。
 
 参考未合入的 #4756，WTF 新增默认关闭的 `VICTORY_TEXTURE_FAST_QUEUE=1`，可从两个 PowerShell 启动入口用 `-TextureFastQueue` 选择。存在本轮待上传纹理时，将已上传且无原地改写记录的内容复查排在后面。现有的 mip 优先额度、已知动态纹理复查、上传预算及纹理摘要保持原策略。上游单项固定路线试验报告待服务数量由 9,433 降至 2,951。本机隔离 128 列表轮曾采到 7,715 个到期待处理项。需用手机和货架相同机位核对重入镜细节，用室外系列实显帧核对 P95。[纹理上传顺序](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/4756)
@@ -263,6 +423,16 @@ RTX 5060 Laptop（621.01）实测 D3D12 `OPTIONS5` 返回 DXR 1.2，并能取得
 57 项宿主描述符测试通过，包含上传与复查争用额度、已知动态纹理优先保留、可用额度有余时服务复查，以及仅剩复查时恢复原先排序。实显采集入口为 `Measure-ToneLutDisplay.ps1 -Current -TextureRecheckFast 0 -WideDetileCandidate -SamplerOrder 1 -TextureFastQueue 0/1`，加上 `-SamplerFullRoute` 可跑到检查点。两侧使用同一引擎与缓存种子。单元测试记录见 `repo-baked-material-20261130/victory-4756-descriptor-tests.log`。
 
 隔离构建 `EDEEAD61` 的关闭和开启两侧均识别指纹 `f14059ea3208e503` 下的 3,071 条已建 PSO，无待建项和拒绝项。见 `runtime-texture-fast-queue-20261201/cache-check-*.log`。
+
+固定路线采集改用保留宿主呈现计数的隔离构建 `CD8ACDB6`。队列开关两侧共用该引擎和缓存种子。逐条核对预热列表与 `f14059ea3208e503` 的已完成记录，3,071 条选中管线全部匹配。见 `runtime-texture-fast-queue-traced-20261202/cache-selection-proof.json`。
+
+两轮都写入新的 `SARC0015/v2`，保留了至少 10 秒前台 3D，正常退出，Windows 未记录运行期稳定性事件。关闭／开启侧的整段平均为 19.03／15.54 FPS，1 秒峰值均为 32 FPS，P95 为 100.08／100.44 ms。室外步行分别为 9.35／9.82 FPS，P95 为 133.75／133.48 ms。两侧的室外速度均未达到 10 FPS，队列仍默认关闭。
+
+同一缓存下仍观察到不同的运行时管线就绪程度。关闭／开启侧从启动到首次 DLSS 提交为 85.59／101.40 秒，首帧附近已报告的管线等待量不同。开场选区的每五秒统计中，待建管线中位数为 0／163.5，待处理纹理中位数为 17,130／23,537。开启侧的逆光双人出现低模和衣物细节缺失，餐厅服务员在两侧各有可见细节。该轮先开后关，结果不能把开场差异单独归到纹理队列。固定路线的逆光截图新增画面内标题核验，离线重放对两轮均选中两张实际逆光镜头，并排除了原开启侧误选的手机帧 2579。见 `p34-texture-fast-queue-route-{0,1}-20261202-*/route-results.json`、`repo-baked-material-20261130/texture-fast-queue-route-ab-20261202.json` 和 `texture-queue-backlit-cue-replay.json`。
+
+将三轮日志对齐到翻栏后步行和抓捕动作之间。队列关闭／开启的各八次采样均超出 DXGI 本地预算，中位数分别超出 435／236.5 MiB。此前室外达到 10.36 FPS 的一轮有七次采样，预算余量中位数为 47 MiB。三轮宿主 Present 调用中位数为 0.63–0.69 ms，待建 PSO 中位数均为零。提交线程工作期间 GPU 队列空档中位数为 28.7–32.6 ms，同时存在显存压力与提交空档。见 `repo-baked-material-20261130/latest-outdoor-submit-budget-20261202.json`。
+
+参考 VIctory-NVIDIA `34327d9c` 加入隔离候选 `7FF141E3`，仅提高独立分配的本地渲染目标和深度纹理的 D3D12 驻留优先级。纹理画质和预算设定沿用基线。单元测试核对了显存侧渲染目标和深度纹理，以及普通纹理、仅有 UAV 标志的纹理和上传内存。开关两侧在同一缓存指纹 `f14059ea3208e503` 核对了全部 3,071 条已用 PSO。实显入口为 `Measure-ToneLutDisplay.ps1 -Current -TextureRecheckFast 0 -WideDetileCandidate -SamplerOrder 1 -ResidencyPriority 0/1 -SamplerFullRoute`，对照室外帧时间、显存预算和连续画面。证据见 `runtime-rt-residency-20261202/cache-selection-proof.json`。[D3D12 驻留优先级](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device1-setresidencypriority)
 
 隔离候选 `979B5424` 与 `B39D5B81` 的 285 个源码和构建文件逐字节比对，仅 `victory-formats/src/texture.rs` 有差异。候选在同一缓存指纹 `e5093c888df0bb23` 下命中 3,071 条 PSO，无待编译项。使用 `Measure-ToneLutDisplay.ps1 -Current -TextureRecheckFast 0` 做基线，在同一配置添加 `-WideDetileCandidate` 选择候选。两侧固定 8 MiB 写监视、关闭纹理提前复查及 GPU 回读。验收以固定路线和检查点证据为准。见 `runtime-wide-detile-20261201/recheck-0-cache-check.log`。
 
@@ -380,6 +550,402 @@ WTF 已适配 cool_fox `6f633e4` 的着色器转译索引。在每次转译中�
 
 从 cool_fox #188 适配 `VICTORY_LIST_KEEP_FAST=1`，在命令列表复用动态描述符视图时先比较宿主资源标识。已有同一资源时避开一次加锁与 COM 引用的增减，资源替换与清空仍在原槽位锁下同步更新标识。开关默认关闭。262,144 个动态槽在开启时每个视图堆增加约 2 MiB 主机内存，持久视图槽无需增加空间。两种配置的描述符测试各通过 64 项、跳过 1 项，覆盖资源替换、再次绑定和清空。隔离构建 `2F3F1761` 的两种配置均识别同一个键下的 3,071 条预编译管线，键为 `e5093c888df0bb23`。固定分辨率和渲染参数后，在相同暖缓存上单独比较开关前后的帧时间及纹理重新入镜。证据见 `repo-baked-material-20261130/list-keep-fast-descriptor-*-tests.log` 与 `list-keep-fast-cache-check-20261201`。 [cool_fox #188](https://github.com/DoubleGhosty/cool_fox/pull/188)
 
+快速路径现也覆盖动态原始缓冲区的 SRV、UAV、常量缓冲视图和清空。WARP 在快速路径关闭、快速路径开启且保留常量缓冲、快速路径开启且不保留常量缓冲三组配置下均通过重复绑定、偏移变化、替换和清空测试。实际收益仍需用扩展后的构建复测。见 `repo-baked-material-20261130/root-view-retention-tests-20261202.log`。
+
+三轮固定室外段中，描述符槽位扫描的窗口中位数为 6.2–7.0 ms，合并刷新范围及整理刷新的阶段为 3.2–3.7 ms，命令列表关闭前等待该扫描为 3.9–5.45 ms。轮询位图现在先用掩码选出当前分组，再枚举该组的槽位。测试确认原有顺序及跨字边界一致。按 737,855 个槽和 72,000／150,000 个活跃位的两组数据，单次筛选中位数分别从 0.060／0.097 ms 降至 0.010／0.014 ms。见 `repo-baked-material-20261130/latest-outdoor-submit-budget-20261202.json` 所列运行的日志和 `root-slot-mask-tests-20261202.log`。
+
+`VICTORY_DENSE_HEAP_RANGES=1` 候选用连续数组保存活跃的缓冲区范围，槽位表保存数组位置。每次刷新覆盖相同的缓冲区和区间。用 72,000 个视图、4,400 份宿主副本回放 160 轮，包含分段清空、重复绑定、换绑、移除和重新填充，两条路径的逐缓冲区区间均一致。稳定样本的更新及合并中位数为 1.82 → 0.65 ms，每轮另加 2,048 次写入的样本为 1.84 → 0.72 ms，范围记录数组占用为 23.2 → 7.9 MiB。开关默认关闭。固定路线用同一构建、同一暖缓存与输入，单独切换开关并核对室外实显、列表等待和重新入镜画面。见 `repo-baked-material-20261130/root-dense-heap-ranges-tests-20261202.log`。[mandy 同类开销对照](https://github.com/ProjectLeonida/mandy/commit/ec1d858463d01a2e81dc38a2e7e228066dda005a)
+
+两项描述符改动通过 `x86_64-pc-windows-msvc`、静态 CRT 和 `wtf-launcher` 功能的离线编译检查。使用 `Build-Launcher.ps1` 完成发布构建 `D:\GTAVI\Florida-render-validation\dense-l-20261202\WelcomeToFlorida.exe`，SHA-256 前缀为 `805FD1BF`。版本检查返回 `victory 0.1.0`，内置 Series S 配置与源码逐字匹配，默认选择 DLSS Quality、关闭帧生成。见同目录的 `build-receipt.json`、`launcher-verification.json` 及 `repo-baked-material-20261130/root-dense-launcher-build-short-20261202.log`。
+
+同一 RTX 5060 上，`805FD1BF` 和上一候选 `73857AC9` 用固定路线配置执行 `warm --used --limit 0 --jobs 1`，均报告当前指纹 `c5665a193f7e268f`。归档正式轮的 `f14059ea3208e503` 有 3,071 条成功记录，其 `2D030025` 构建嵌入的转译器版本与当前不同。该次初检的成功 PSO 数为 0。独立种子 `dense-l-20261202/warm-metadata-check` 已准备管线目录和着色器记录，固定路线的 2,975 个着色器全部通过当前转译器，首轮用时 80 秒，重复读取用时 2 秒，2975 份缓存条目均无改写。枪店 `SARC0015/v21` 种子的 10 个文件哈希匹配。见同目录的 `current-formal.warm.log`、`prior-formal.warm.log`、`route-cache-receipt.json`。
+
+逐条核对后，固定路线的 3,071 条 PSO 恰好引用上述 2,975 个着色器。并入枪店对照使用的扩展清单后，共 4,560 条 PSO、4,299 个着色器，共用记录逐字节一致。新增的 1,324 个中有 1,322 个成功预转译，余下 `6b82bc7d22016cb5`（PSO `feb7fa2b4be9247bcc3d22713b837d87`）和 `a10179ab7eda0dc3`（PSO `493e8f871b334161f67c9d6ae8992cc7`）均因默认 Wave32 转译拒绝。单独开启宽波时第二个通过 DXIL 验证，实际 PSO 创建与画面影响另验。两份管线及着色器记录裁为约 38 MiB，独立种子默认选择固定路线的 3,071 条。缓存内 4,297 份成功转译的静态采样器均已覆盖，采样器表从 23 项扩至 25 项，新指纹为 `75c7a5c67eb1aa7a`，就绪的宿主 PSO 为 0。见 `dense-l-20261202/route-and-gunshop-shader-preflight.json`、`additional-wave64-psos.json` 和 `compact-route-cache-check.log`。
+
+复核枪店照明正常的第 31945、32083 帧，两帧命令列表均未记录上述两个 Wave64 程序的调度。该轮曾拒绝转译 `6b82bc7d22016cb5`，并两次记录跳过该计算程序。黑帧仍优先对齐同帧 G-buffer、间接光和超分前颜色。见 `dense-l-20261202/gunshop-normal-control-wave64.json`。
+
+WARP 调试层给出 `a10179ab7eda0dc3` 宽波版本被拒绝的具体原因。该 DXIL 请求 32 个 lane，本机 WARP 的上限为 4。同一探针成功创建对照 `34fb51b8a0312e82` 的计算 PSO。随后逐条向本机 Wave32 硬件设备提交上述两条实际记录的管线，`805FD1BF` 开启 `VICTORY_WAVE_WIDE=1` 后创建 `a10179ab7eda0dc3` 的 PSO，用 `3DEFDF47` 开启 `VICTORY_WAVE64_PAIRED=1` 后创建 `6b82bc7d22016cb5` 的 PSO。两次均为单管线创建，耗时约 5.99／5.82 秒。游戏内调度、GPU 输出、阴影变化和帧时间仍待复测。见 `dense-l-20261202/wave64-hardware-pso-verification.json` 及 `wave64-warp-debug-probe.log`。
+
+用 `805FD1BF` 和 25 项静态采样器清单补编固定路线清单。单进程 893 秒成功创建全部 3,071 条 PSO，无宿主创建拒绝或子进程异常退出。复核成功记录的集合与清单逐项一致，再运行同一条 `warm --used --jobs 1`，指纹 `75c7a5c67eb1aa7a` 下待补编为 0。管线目录、着色器记录和采样器清单哈希均相同。此轮记录的是离线创建结果，存档加载后的管线就绪与首次可辨认 3D 时间另行计量。见 `dense-l-20261202/route-cache-receipt.json`、`formal-psos-185154.stdout.log` 和 `formal-psos-reuse.stdout.log`。
+
+### 12 月 3 日材质流送与枪店复现
+
+DirectStorage 的写入保留到下一次人物或装饰烘焙。旧实现超过 16,384 段时会截去一部分区间，导致烘焙继续采样更新前的纹理。现沿用原有区间合并，超限时再合并相邻记录，保留所有实际写入。三批共 98,304 段的回归验证每段仍被覆盖。另修正未使用物理视图索引的纹理驻留查询。首尾页未提交时，仍检查中间页，排除 guard 和禁止访问的页。真实 Windows 虚拟内存测试同时覆盖默认和强制区域查询设置。证据见 `dg-20261202/texture-stream-launcher/texture-tests.log`。[烘焙写入修正](https://github.com/ProjectLeonida/mandy/pull/3048) · [驻留页计数修正](https://github.com/ProjectLeonida/mandy/pull/3046)
+
+用 `2DC1942E` 和 `SARC0015/v21` 副本做枪店黑帧采集。隔离进程约 90 秒提交首个 720p → 1080p Quality 帧，帧生成关闭。同一存档在这轮从住处电视机前开始，旧路线从浴室开始。起点匹配最高 0.114，低于 0.55 阈值，未发出移动或转视角输入。采集器没有命中枪店，也没有触发 GPU 回读。隔离窗口正常关闭，复现失败与阴影、材质的修复效果分别记录。见 `p4-dg-stages-gunshop-20261203-000356-960/replay-stop.json`、`replay-start-observed.jpg` 和 `test-stop.json`。
+
+根目录 `Build-Launcher.ps1` 编译含两处改动的候选 `2BE4EE32`，并通过版本和源码哈希核对。除纹理内存测试外，五项描述符发布检查和九项间接光检查均通过。新候选在 RTX 5060 Laptop 的独立缓存中用 17.75 秒创建 38 条开场人物材质及形变管线，指纹 `9a6976c2da33a06a`。逐项核对成功记录，复查无待补编。这批准备限于所选开场管线，整条路线只在前一个诊断构建做过实显测量。见 `dg-20261202/texture-stream-launcher/build-receipt.json`、`publication-and-light-tests.log` 和 `opening-warm-receipt.json`。
+
+本轮清理了枪店诊断和序章候选中各 4,300 个与现有暖缓存逐字节相同的文件，共 280,054,552 字节。两轮的配置、存档、关键帧和运行中新生成的缓存记录仍可用于复核，见各轮 `cache-duplicate-cleanup.json`。
+
+### 12 月 3 日上游复核与首个检查点
+
+PortWatch 追踪器于 12 月 3 日 10:40 更新（北京时间），收录 45 个项目，另列 30 个候选。cool_fox 主分支仍为 `821654fe`，此前已合并的 #197 在超预算时整理纹理块，并允许释放腾空的块，默认关闭。待合并的 #203 在动态描述符槽回收时释放资源引用，并提出按内存压力回收闲置槽。#204 增加 8 GB 预设，其中包含舍弃最高细节 mip 的设置。两项均待同机验证。Foxhound 的 `next` 为 `a3a85123`，本轮看到的分支改动针对 1920×1200 界面。[PortWatch](https://portwatch-vi.xyz/) · [cool_fox 主线](https://github.com/DoubleGhosty/cool_fox/commit/821654fe9a9910566723e0834306977af91c2469) · [cool_fox #197](https://github.com/DoubleGhosty/cool_fox/pull/197) · [cool_fox #203](https://github.com/DoubleGhosty/cool_fox/pull/203) · [cool_fox #204](https://github.com/DoubleGhosty/cool_fox/pull/204) · [Foxhound next](https://github.com/readmet3xt-lab/foxhound/commit/a3a851236983bdb7dc4eeccda9cefd4568e77158)
+
+PortWatch 新列出的 VIctory-RTX `56998a71` 为 `CS_ShadeAlpha` 输出的体积光照探针加上限，按距离修正近处角色的残留探针块，并用游戏逻辑帧编号匹配反射遮罩与天空。WTF 当前已有散射输出的 `VICTORY_AMBIENT_AIR` 上限。新增候选在更早的探针输出阶段作用，作者记录为 RTX 5070 Ti 的室内存档。Hybrid 的 `3b2eb50a` 将连续描述符复制合批，减少锁与堆查找。Hydra 的 `9dca5652` 修正它自己的内存守卫拒绝创建调色管线的问题。三项尚无 WTF 本机对照。[VIctory-RTX 室内探针](https://github.com/HUAXIANs/VIctory-RTX/commit/56998a719872e6c47041db7f9f0705ad5308fd80) · [Hybrid 描述符批处理](https://github.com/Bebrik229/VIctory-NVIDIA-Hybrid/commit/3b2eb50a3aaf9a43340941b185705cf4cdfb9fef) · [Hydra 内存守卫](https://github.com/ToLIManl/VIctory-Hydra/commit/9dca565268b81917e816fc95762cc79dbb86274b)
+
+WTF 补上 Mandy #2965 的只读深度绑定顺序。在扫描直接索引的纹理前登记当前只读深度目标。同一 draw 还读取该深度纹理时，宿主保留 `DEPTH_READ | SHADER_RESOURCE`。Mandy #3178 另修复 DXIL `PSV0` 里重复语义名在旧校验器上的兼容问题。WTF 的 `PSV0` 仍复用名称偏移，本机校验器为 1.8，留待独立验证。VIctory-xmem #270 优化 Linux 离线预编译写盘，WTF 当前的状态记录已经使用追加。 [Mandy #2965](https://github.com/ProjectLeonida/mandy/pull/2965) · [Mandy #3178](https://github.com/ProjectLeonida/mandy/pull/3178) · [VIctory-xmem #270](https://github.com/lobomfz/VIctory-xmem/pull/270)
+
+用 `2BE4EE32` 在同一 RTX 5060 上以两个进程补编固定路线。3,071 条成功记录与完整清单匹配，指纹 `9a6976c2da33a06a`，耗时 519.28 秒，零创建失败。对齐实显的 `E332CF51` 与含深度修正的 `F7323883` 都识别全部 3,071 条离线记录。两轮从首次宿主实显 DLSS 起算 30 秒分别为 3.17／2.97 FPS，实际管线队列仍积压数百项。前一轮从空的宿主管线库开始，停在监舍机位。后一轮载入前一轮新生成的 25,608,670 字节宿主管线库，并走完路线，两轮的对比无法单独衡量深度修正。见 `dg-20261202/texture-stream-formal-warm/warm-receipt.json` 及两轮 `opening-foreground-metrics.json`。
+
+`p2-current-depth-formal-warm-20261203-104116-000` 的首次宿主 DLSS 呈现在启动后 101.41 秒返回。实显第 2349 帧至首个检查点历时 866.82 秒，平均 15.50 FPS，一秒峰值 29 FPS，P50／P95 为 50.26／100.50 ms。室外第 14222 帧至第 14618 帧前共 40.72 秒，平均 9.73 FPS，P95 为 133.33 ms。写入隔离 `SARC0015/v2` 后再显示 260 个前台 3D 帧，进程正常退出。系统事件和渲染日志无设备丢失、驱动重置或分配失败。峰值与室外平均低于验收要求。开场第 2370、2396、2414 帧仍有异常几何或大片发黑，第 2460、2470 帧可辨认人物。枪店和布莱恩仓库门锁尚待相同机位复测。见 `formal-route-audit.json`、`checkpoint-display.json`、`opening-review.jpg` 及 `outdoor-boundaries.jpg`。
+
+以上路线整卡显存峰值 7,859 MiB，系统可用物理内存最低 170 MiB。按渲染日志约每五秒记录的 DXGI 本地段查询，166 次路线采样中有 105 次超出进程当时的预算，最多超出 206 MiB，进程本地显存采样峰值 7,003 MiB。纹理队列在 68 次采样报告新纹理等待。该日志只提供本地段的连续采样。证据为 `local-vram-from-texture-queue.json`。两轮保留 183 张关键、相邻和定期采样帧，清理其余 458 张截图，共约 1.14 GiB，清理后正式报告的 SHA-256 不变。见两轮 `frame-archive-cleanup.json`。
+
+根目录 `Build-Launcher.ps1` 编出的启动器 `97C496E3` 已包含深度修正。在固定路线配置下验证 `victory 0.1.0` 和暖缓存指纹，识别 3,071 条已生成管线，零待补编。实显路线使用带帧追踪的 `F7323883`。该轮 `VICTORY_CARD_AWAKE=1`，GUI 默认值为 `0`，因此正式启动器的默认选项仍需实显复测。见 `dg-20261202/texture-stream-depth-runtime/production-launcher-build.json` 和 `production-route-warm-index.stdout.log`。
+
+### 12 月 3 日动态描述符资源回收
+
+动态槽归还后，原代码留住该槽的资源引用，直到后续写入替换它。候选 `VICTORY_RELEASE_DYNAMIC_REFS=1` 仅处理本次实际归还的动态槽。在分配器锁内取出 D3D12 资源引用并同步清空快速路径的指针，命令列表将这些引用合批交给现有提交回收队列。测试覆盖位图跨字边界、部分归还、重复归还、堆身份及换绑。开关默认关闭，后续实显对照使用同一构建。 [cool_fox #203](https://github.com/DoubleGhosty/cool_fox/pull/203)
+
+对齐上两轮首次 DLSS 后的 30 秒。两轮的 DXGI 本地显存六次采样均在预算以内，纹理加权准入分别有 4／6 和 5／6 次受限，待建 PSO 的中位数为 863／847。深度修正版的第 2370、2396、2414 帧附近同时记录到准入受限和待建管线。全路线 68 次准入受限中有 63 次同时有待上传槽。商店内 33／35 次、室外 7／8 次同时满足这两个条件。对齐使用每约五秒的日志采样和实显时间，留待阶段回读判断异常的起点。见 `dg-20261202/dynamic-resource-references/opening-queue-and-pipelines.json` 及 `prior-fixed-route-with-budget.json`。
+
+候选 `91221167` 使用发布功能和同一实显帧计数，版本校验通过。开关两侧复用相同的 3,071 条预热记录、从上一轮保存的 25,830,806 字节应用管线库和独立路线设置，仅改变 `VICTORY_RELEASE_DYNAMIC_REFS`。脚本的配置差异检查已通过。报告按场景记录 DXGI 本地预算、纹理队列和帧时间，可用商店和室外段对照。见同目录 `trace-build.json`、`paired-launch-verification.json` 与 `Measure-DynamicResourceRefs.ps1`。
+
+最终合批源码在 WARP 上通过三组进程验证。回收开启且指针快速路径关闭时通过资源归还用例，两个开关均启用时通过 9 项动态槽相关测试，回收关闭时通过原有保留行为检查。三个进程均以代码 0 退出。源码凭据与实显候选一致，见同目录 `batched-warp-results.json`。本轮暂未进行 RTX 5060 的帧率和画面对照。
+
+复核第 2511 帧的宿主跳过记录。本轮缓存中，涉及的 68 条管线全有指纹 `9a6976c2da33a06a` 的成功预热记录，其中 37 条仍被归为慢项。125 次因待建而跳过的操作包括 55 次网格绘制、36 次顶点路径绘制和 34 次计算操作。此前进程内预载的 38 条关键管线也都已预热，和该帧跳过的管线没有交集。后续开场验证分别对齐这些键的实际就绪时间、首次绘制和画面。见 `dg-20261202/dynamic-resource-references/opening-current-key-coverage.json`。
+
+动态引用回收开启组第一次启动于 11:50:53。宿主识别 3,071 条预热记录，约 98.55 秒记录首个 720p → 1080p DLSS Quality 帧。实显采集未能识别帧标记，隔离进程经窗口关闭命令以代码 0 退出。DXGI 实际采样的帧标记亮位为 141，旧阈值为 165。采集器现在用帧标记同步字校准亮暗两档，再核对 CRC。保存的原始采样成功解出第 2726 帧并与该次宿主呈现对应。旧轮第 2349 帧和四种亮度组合也通过，统一颜色、翻转位和异常色值均被拒绝。11:56 重跑在启动阶段遇到桌面交互，隔离进程正常退出。两次均未生成验收帧率。证据见 `p2-dynamic-resource-refs-on-20261203-115052-596/stamp-decoder-verification.json`、两轮 `test-stop.json` 及 `cache-duplicate-cleanup.json`。
+
+上一轮完整路线在首次 DLSS 前写入了 79,713 条新增创建记录，实际使用清单没有引用这些新增项。两份管线和着色器目录合计增长 209,583,506 字节。候选 `VICTORY_PIPELINE_BOOK=used` 在 draw 或 dispatch 首次请求管线时记录，包括已请求但尚未就绪的管线。退出时会将最后一批写盘。原用法 `=1` 仍记录创建。证据见 `dg-20261202/dynamic-resource-references/created-versus-used-boot-catalogue.json`。
+
+两种管线簿模式分别通过三项测试，核对写入时机、实际写盘记录、重复键和损坏尾部。见 `dg-20261202/pipeline-book-used/book-test.json`、`actual-book-append-times.json`。两个提前结束的隔离实例清理了与基线逐字节相同的镜像及宿主管线缓存，共 297,855,756 字节，保留运行新增的管线、帧标记样本和日志。等待可用前台的第三次准备未启动游戏。
+
+### 12 月 3 日阴影写入选次与纹理预算复核
+
+六份已存的开场颜色目标绑定记录中，有三份对同一 FP16 目标绑定了多次次表面散射绘制 `e070816c3b889df0`，次数为 24、12、12。隔离诊断构建 `59F1F403` 新增 `VICTORY_STAGE_SCENE_WRITER_OCCURRENCE=<shader>:<序数>`。它按符合目标格式和尺寸的录制调用选次，每个程序在一个触发帧最多回读一对 624 × 352 区域，执行次序按直接队列的 GPU 时间戳核对。三项回归覆盖输入解析、跨帧录制交错和旧帧重复请求。指纹 `1249dc655558d783` 的 3,071 条预热记录均已识别，零待编译。证据见 `dg-20261202/shadow-stage-verification/writer-occurrence-build.json` 与 `writer-occurrence-tests.log`。
+
+在旧第 2381 帧的两次回读之间，卫衣选区的 2,914 个像素中，线性亮度不超过 0.01 的数量始终为 2。延迟合成后有 2,901 个像素比合成前略亮。这一选区可用于追踪先变暗的写入。枪店和门锁的纯黑症状仍需在各自机位捕获。见同目录 `ordered-2381-local-regions.json`。
+
+逐条对齐首个检查点路线的 166 次 DXGI 样本与纹理准入日志。实际准入线低于当时的 DXGI 预算 660–688 MiB，105 次超预算中有 45 次仍可准入，超预算时已分配纹理块内部空档中位数为 795 MiB。这些空档随块计入实际显存用量。用相同样本把这条准入线改为预算减 512 MiB，原本被拒绝的 68 次中有 62 次将满足放行条件。继续检查已有块的安全复用和回收。见同目录 `route-texture-headroom.json`。
+
+12:36 前台复测等待约 140 秒，测试窗口未启动。该候选的同帧输出、枪店和仓库门锁的画质，以及固定路线帧率继续等待实显验证。见同目录 `foreground-attempt.json`。
+
+### 12 月 3 日 PortWatch 与纹理池复核
+
+- PortWatch 的公开索引于北京时间 13:27 更新，收录 45 个跟踪项目和 30 个候选。DoubleGhosty/cool_fox 主线和 `v2026.12.02.01` 仍为 `821654fe`。#205 把 GPU 写入的 `R32_UINT` 光照纹理直接按 `R9G9B9E5` 读取。RTX 5060 的 Proton 对照省去了这条路径的复制，开关关闭和开启时的总 GPU 时间分别为 42.6 和 43.2 ms，各测一轮。#207 补足 Wave32 上的分歧 LDS 转译，有两次非空计算调度的逐字节对照。本机 `6b82bc7d22016cb5` 和 `a10179ab7eda0dc3` 已分别在不同开关下创建 PSO，正常枪店的两个采样帧没有这两份程序的调度。枪店发黑时的作用仍需同帧验证。[PortWatch 索引](https://portwatch-vi.xyz/data/tracker.json) · [cool_fox 正式版](https://github.com/DoubleGhosty/cool_fox/releases/tag/v2026.12.02.01) · [光照纹理别名](https://github.com/DoubleGhosty/cool_fox/pull/205) · [Wave32 LDS 转译](https://github.com/DoubleGhosty/cool_fox/pull/207)
+- Foxhound 主线为 `7dbcdcb1`，正式版为 `v0.8.3.3`。待合并的 #499 让内存策略拒绝与真实分配失败走不同路径。#510 修正纹理池余量。#525 将烘焙前的全堆扫描与本次烘焙需要的纹理分开，后续可单独对照尖峰和烘焙结果。[Foxhound 主线](https://github.com/readmet3xt-lab/foxhound/commit/7dbcdcb1db820785b7134db9a33a34c2c6a9b64d) · [分配冷却](https://github.com/readmet3xt-lab/foxhound/pull/499) · [显存余量](https://github.com/readmet3xt-lab/foxhound/pull/510) · [烘焙纹理](https://github.com/readmet3xt-lab/foxhound/pull/525)
+- Mandy 主线 `d9b618f1` 的新合并主要涉及启动器及帧生成条件。待合并的 #2915 修复 CPU 从线性渲染目标读取保存照片时拿到全零。门锁是否走该路径需从实际目标的布局和读者确认。Hydra 的 `207130a4` 通过环境光参数调整改善夜间暗部，`60d36c72` 新增启动配置与内存分档。XCL #3701 优化 3D 体积纹理的行距上传，可用于水面与雾的独立对照。Kelvaroq 主线 `dfc39e1a` 和正式版 `v0.2.0` 的差异仍为文档。VIctory-NVIDIA 与原 VIctory-fork 的 GitHub 主线请求返回 451，最新公开状态无法核对。[Mandy 主线](https://github.com/ProjectLeonida/mandy/commit/d9b618f10150f275c30088e4769c1acbf1d8d689) · [线性目标回写](https://github.com/ProjectLeonida/mandy/pull/2915) · [Hydra 暗部配置](https://github.com/ToLIManl/VIctory-Hydra/commit/207130a47f12e0b38f595a1658ac91466f49663a) · [Hydra 主线](https://github.com/ToLIManl/VIctory-Hydra/commit/60d36c72792e60643b6905947444af4ea98c0c58) · [XCL 体积纹理](https://github.com/xcl-dev/xcl/pull/3701) · [Kelvaroq 对照](https://github.com/stellarr-studio/kelvaroq/compare/v0.2.0...dfc39e1aac7dfd9bbacfecf363ac610af5815380) · [GitHub 公告](https://github.com/github/dmca/blob/master/2026/12/2026-12-01-take-two-2.md)
+
+- Foxhound 新增待合并的 #527 和 #528。#527 尝试减少资源刷新时的写入日志读锁开销。#528 针对 #472 的无锁摘要，检查同一物理页的多地址写入是否已整批发布，避免刷新误判为无需复制。WTF 当前的页写入范围查询仍持有读锁。评估无锁摘要时需一并验证批次发布和旧内容复用。[写入日志读取](https://github.com/readmet3xt-lab/foxhound/pull/527) · [别名批次发布](https://github.com/readmet3xt-lab/foxhound/pull/528)
+
+原有 48 KiB 首、中、尾窗口会漏掉通过另一个映射写入的内部 64 KiB 页。隔离开关 `VICTORY_TEXTURE_PAGE_RECHECK=1` 每张大于 48 KiB 的纹理最多额外抽查 32 个页，每页读取 256 字节。两项发行模式回归通过，覆盖 Windows 同一物理页经另一个映射晚写入，以及 128 页纹理的后段写入。扫描仍可能漏掉未抽中的页或页内未读到的改动。XCL #3725 通过物理页表读取，每个选中页读三个 128 字节样本，每张最多抽查 256 页、每帧最多检查 32 张纹理。[XCL 分页纹理复查](https://github.com/xcl-dev/xcl/pull/3725)
+
+指纹测量使用已驻留的合成内存，发行模式下交替测五轮，每轮每组 2,000 次。关闭和开启分别为以下中位数（五轮范围），单位为微秒。
+
+| 纹理大小 | 关闭 | 开启 |
+| --- | ---: | ---: |
+| 1 MiB | 2.48（2.43–2.61） | 2.91（2.86–4.81） |
+| 4 MiB | 2.44（2.43–3.34） | 3.70（3.57–3.82） |
+| 16 MiB | 2.47（2.41–2.90） | 3.76（3.72–4.04） |
+
+12 月 3 日固定路线的页复查开关关闭。159 个约五秒的日志窗口中，旧实现的纹理复查耗时中位数为 7 ms，P95 为 78 ms，最高 136 ms。每个窗口判为未变化的检查次数中位数为 1,029，P95 为 16,827。有明细的 122 条晚写入警告中，121 条超过 48 KiB 且对应页存在其他映射，其中 97 条跨越最多 32 个页。警告有输出频率限制，统计只覆盖旧实现已检测到的写入。证据见 `p2-upstream-texture-pool-repeat-20261203-140513-302/late-page-sample-20261203.json` 和同目录的 `texture-page-fingerprint-validation-20261203.log`。
+
+常规纹理 pass 在固定配置下的时间预算为 16 ms，提前上传和烘焙各有预算，页复查尚无每帧检查总量上限。实显对照用同一构建、枪店隔离存档及暖缓存，关闭帧生成和 GPU 回读，仅切换页复查。匹配地板、店员和货架机位后，核对阴影内材质和重新入镜的细节恢复，同时记录原生 FPS、P95 帧时间和纹理复查耗时。画质和帧率均待实显验证。
+
+WTF 的纹理池已将两项 Foxhound 修正适配到现有分配器。预取仍可复用已有空间，被拒绝扩张时可由随后需要纹理的绘制继续分配，真实分配失败触发原 500 毫秒冷却。纹理池余量逐块累计当前空闲区间，正在创建或等待回收的区间归还后才计入。两项新回归与八项原有池测试在 WARP 上通过，日志见 `dg-20261202/upstream-texture-pool/pool-tests-warp.log`。
+
+### 纹理分配失败后的恢复
+
+宿主纹理分配首次返回 `E_OUTOFMEMORY` 时，旧代码永久拒绝该纹理，还可能把临时空视图记为已就绪。现在复用现有 500 毫秒冷却，在同一纹理再次被使用时重试。静态描述符恢复后可重新绑定。动态表在新槽中写入恢复后的视图，已录制的命令继续使用原槽。
+
+注入一次分配失败的测试在旧版失败。修正后，用原描述符重绑得到纹理原始像素 `0xa7a7a7a7`。WARP 的 27 项资源测试和 56 项描述符测试通过，同一恢复用例也通过了本机默认 D3D12 设备测试。枪店历史日志记录过纹理准入受限，还需在实际发黑的帧中确认是否发生了这条分配失败路径。见 `dg-20261202/texture-oom-recovery-20261203/` 下的 `baseline-warp.log`、`fixed-warp.log` 和 `host-d3d12-recovery.log`。
+
+隔离发行候选 `EAA6D165` 通过启动器编译及版本检查。按固定路线配置验证暖缓存索引，识别到 4,560 条已知 PSO 中的 3,071 条已预热记录，指纹为 `9a6976c2da33a06a`。枪店、门锁和固定路线的实显帧时间仍需验证。见同目录 `release-build-receipt.json` 和 `warm-index-receipt.json`。
+
+### 光照纹理首次复制
+
+WTF 的 `R32_UINT` 光照目标通过复制提供给 `R9G9B9E5` 采样视图。旧代码将普通纹理上传和光照复制登记在同一个列表记录中。若视图先从客体内存上传，光照源在同一列表的后续采样中才首次可用，旧实现可能把复制判为已完成。WARP 复现以 `0x5a5a5a5a` 填入光照源，旧代码从采样视图读回 `0x00000000`。
+
+修正后独立记录光照视图最后一次复制的宿主源，源或目标更换时按当前资源重新取得复制布局，并复用容量足够的中转缓冲。开启纹理池及提交前上传时，测试依次读回原 `R32_UINT` 源的 `0x5a5a5a5a` 和同地址更换为 `RGBA8_UNORM` 后的 `0xa5a5a5a5`。普通上传配置的 26 项资源回归在 WARP 通过。验证日志见 `dg-20261202/shadow-stage-verification/light-alias-copy-warp-20261203.log`。
+
+地址复用的 WARP 对照中，较新的临时目标覆盖旧登记。释放临时目标后，旧代码查不到仍存活、已经写入的光照源。修正后，临时目标从未分配宿主纹理时可恢复旧登记。有宿主纹理的目标释放时会废弃更早的登记，防止取到可能已被覆盖的旧内容。修正后两种上传配置各通过 27 项资源测试，回读分别得到 `0x5a5a5a5a` 和 `0xa5a5a5a5`。见 `dg-20261202/light-alias-target-stack-20261203/` 中的 `baseline-warp.log`、`fixed-warp-resource.log` 和 `fixed-warp-pooled-prelude.log`。
+
+用根目录启动器的发行编译参数构建隔离候选 `1478CD2A`，通过 `--version` 并确认自带实显帧号记录。按固定路线的 Series S、DLSS Quality 1080p、关闭帧生成设置检查暖缓存，新旧两个发行候选均识别到 4,560 个已知 PSO 中的 3,071 个预热记录，指纹均为 `9a6976c2da33a06a`。该检查仅校验索引识别与环境匹配。枪店黑影、仓库密码锁以及两轮固定路线画质与帧时间仍待实测。见 `release-build-receipt.json` 和 `warm-index-receipt.json`。
+
+照明正常的枪店参考第 31945、32083 帧的命令清单分别录有 21、17 次别名复制。枪店发黑时仍需在同帧对齐写入源、采样视图、G-buffer 和超分前颜色，并用关闭帧生成的实显帧时间验收。现有回读证明两帧正常参考经过该路径。见 `capture-20261202-014639-424/frame-31945-ops.txt` 和 `frame-32083-ops.txt`。
+
+在 Windows 上，RTX 5060 Laptop 和 WARP 都报告支持增强屏障与 Relaxed Format Casting。独立 D3D12 探针把 32 组覆盖全部共享指数的 RGB 值写入 `R32_UINT` UAV，再直接以 `R9G9B9E5` SRV 采样。在两个后端上，直接采样、原有复制路径和计算期望的 RGB 回读全部逐位一致，调试层未报错。WTF 接入前还需验证新旧描述符并存时，各自仍跟踪其实际绑定资源。枪店画质和帧率待实显验证。探针、校验值和原始日志保存在 `dg-20261202/light-alias-view-20261203/`。 [cool_fox #205](https://github.com/DoubleGhosty/cool_fox/pull/205)
+
+同一枪店运行的资源日志与两帧命令清单中的 38 条别名复制全部对齐，记录的格式均为 `R32_UINT → R9G9B9E5`。有 12 种尺寸与子资源数量的组合，最大尺寸为 2304 × 576。日志只记录子资源总数。对两个六子资源尺寸分别验证六层阵列和六级 mip，并补测六层三级 mip。RTX 5060 Laptop 和 WARP 均完成 15 种诊断布局、各 1,664 个采样点。直接采样、原复制路径和计算期望逐位一致，调试层未报错。回读使用 `Texture2DArray`，资源替换时的描述符生命周期和同一通道对源纹理的读写顺序仍须验证。见 `gunshop-alias-pair-layouts.json` 与 `layout-probe-receipt.json`。
+
+### 粒子光照与间接光汇聚
+
+暖缓存清单包含四份粒子光照着色器及对应 PSO。用枪店诊断构建 `2DC1942E` 固定 Wave32 重译，四份均通过 DXIL 验证并创建本机计算 PSO。其中 `Sprite` 和 `Trail` 已经使用局部 Wave32 路径，转译诊断将这一选择标为近似。第 31945、32083 帧均无这四份程序的调度。见 `dg-20261202/particle-light-atlas-20261203/`。 [VIctory-NVIDIA 38c1d10](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/38c1d10acbf0807b648663e813cc10c9c9d64a23)
+
+在本机对照 32×1 线程组的间接光汇聚，固定 720p 合成深度和 2,304 个光照单元。每个变体在三种输入上各交错计时 21 次并回读 172,800 个浮点分量。复用权重后，单次调度的耗时中位数比原实现少 0.004–0.006 ms，最大绝对误差为 3.51 × 10⁻⁷，未发现非有限值。当前保留原汇聚代码。实际黑影与全程帧率仍待枪店和固定路线复测。见 `dg-20261202/ambient-weighted-gather-20261203/`。 [VIctory-NVIDIA #2336](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/2336)
+
+### 发布构建的实显采集
+
+此前固定路线使用单独的诊断构建记录帧号。现在 `Build-Launcher.ps1` 生成的发行版也可在验证进程设置 `VICTORY_FRAME_TRACE` 后记录帧号、Present 前后时钟、前台状态与 DLSS 计数。采集器用画面上的标记把实际显示的帧与宿主提交对应，换交换链时帧号继续递增。两项实显记录格式回归和一项 Series S 启动器预设测试通过。按相同格式离线重解码上一轮的八个固定路线机位，帧号均匹配原实显记录。
+
+包含光照复制修正的隔离发行候选 `9D478377` 通过 `--version` 检查。它与上一轮实显构建的转译器摘要一致。已核对 4,560 条管线记录中用于固定路线的 3,071 条暖缓存记录，以及路线设置、宿主管线库和枪店隔离存档的校验值。RTX 5060 Laptop 的驱动为 621.01。证据见 `dg-20261202/shadow-stage-verification/light-alias-release-20261203/` 下的 `build-receipt.json`、`tests.log` 和 `route-preflight.json`。
+
+### 12 月 3 日发行候选开场短测
+
+`9D478377` 在 RTX 5060 Laptop 上确认以 Series S、720p → 1080p DLSS Quality、关闭帧生成运行。暖缓存启动后 97.55 秒取得首个前台 3D 帧。首个 3D 帧起 30 秒内，候选实显 3.27 FPS、P95 550.25 ms，同配置历史参考 `CA5B22A4` 为 18.97 FPS、P95 99.93 ms。候选第 2412 帧中逆光两人的面部细节丢失，画面泛白。第 2484 帧已能辨认 Lucia 的面部和头发。随后窗口持续失焦，隔离进程正常退出，未到首个检查点。枪店和布莱恩仓库门锁的回归待复测。证据见 `p2-light-alias-release-20261203-165859-317/opening-display-review.json`、`test-stop.json` 和原始前台帧。
+
+两轮均加载了同一份 25,608,670 字节的宿主管线库。前 30 秒的六次日志采样中，候选有 343–487 条 PSO 待建，历史参考为 0。参考轮在首个实显 3D 前 16.83 秒已经清空当时的待建队列。两轮均使用 8 个通用 PSO 构建线程，旧源码在本机 24 个逻辑处理器上计算出的慢速 PSO 并发上限为 4，候选实际记录为 2。运行的首个内存样本也有差别，系统可用物理内存分别为 16,039 和 10,304 MiB。先用同一发行候选、同一存档与缓存对照并发上限 2 和 4，测量首个 3D 后 30 秒的 PSO 就绪、跳过的操作、实显帧时间和同镜头画面。
+
+### 开场管线优先级
+
+此前逆光采集第 2511 帧中，125 次因 PSO 尚未就绪而跳过的操作涉及 68 条管线。这些管线已有暖缓存记录，其中 37 条记录曾被标记为慢速，涉及 46 次操作。新增可选的 `VICTORY_OPENING_PIPELINES`，将指定管线排在已被绘制请求的管线之后、普通预热管线之前，仍遵守慢速并发上限。12 项调度回归和 1 项清单解析测试通过。实显增益与缺件改善待用同一构建切换清单验证。清单和选择依据见 `dg-20261202/opening-pipeline-priority-20261203/`。
+
+### 离线预热 D3D12 宿主管线库
+
+发行版的 `warm --used --host-library` 可将已用 PSO 写入游戏启动时读取的 `host-pipelines.bin`。每批由独立进程处理并保存，下一批读取已保存的库。临时文件完成后再替换正式文件，预热过程保留既有的已用清单、慢管线清单和驱动预热记录。常规 `warm --used` 仍用于驱动缓存。[上游宿主管线库预热](https://github.com/trustno1-coder/VIctory-NVIDIA/commit/9232da792bfc44f5804ab6e2b610ac105fbfe3b5)
+
+用 41 条归档开场 PSO 做无窗口验证，初次预热分两批生成 7,379,670 字节的库。由 `Build-Launcher.ps1` 构建的候选 `CA1A2D4F` 在 RTX 5060 Laptop（设备 `10de:2d59`，驱动 621.01）上用 7.5 秒回载全部 41 条，库字节、修改时间和各清单哈希保持一致。另一个同时请求写入的进程在初始化 D3D12 之前退出。该验证启用了 `VICTORY_LIBRARY_STATIC_SAMPLERS=1`。正式路线沿用原选项，已从同一预热目录核对第 2511 帧涉及的 68 条 PSO 和 91 份对应着色器，待用补齐前后的宿主管线库实测并检查开场细节和帧时间。见 `dg-20261202/opening-host-library-20261203/host-library-verification.json` 和 `rtx-preflight/fixture.json`。
+
+同一 RTX 5060 再用正式路线配置预热上述 68 条。默认绕开静态采样器的库路径时，68 条均可创建或回载，只有 12 条直接在宿主管线库命中，库文件没有改写。隔离副本只增加 `VICTORY_LIBRARY_STATIC_SAMPLERS=1`，使用相同的 25 项采样器顺序，库由 25,608,670 增至 36,771,862 字节，第二次在两个新进程中分别回载 40 和 28 条。见 `rtx-preflight/hardware-warm-receipt.json` 和 `rtx-static-probe/hardware-warm-receipt.json`。
+
+在本机驱动上，用合成的 SM 6.6 三维纹理读取做原始 RGBA32F 回读。普通缓存若在新进程中先登记 10 个不同采样器再回载，64 个采样点全部与新建管线不同，RGB 最大差值为 0.015380859375。两边先登记正式路线的同一 25 项后，再增加 10 项，缓存回载与新建的 64 个样本逐字节一致。默认驱动后台工作和关闭后台工作两轮均确认这一结果。此验证覆盖一个线性采样探针。画面、阴影、纹理和帧率仍按同配置的前台路线验收。见 `sampler-output/sampler-output-comparison.json`。
+
+发行候选 `37E308BB` 只让启动时已按清单登记的静态采样器参与宿主管线缓存，并把登记顺序纳入该管线的缓存键。同序回载首批 12 条全部命中，完整抽样 68 条也全部命中。反转相同的 25 项采样器后，使用同一份库和同一批 12 条，只有 1 条直接回载，其余 11 条重新创建。原顺序的库校验值保持一致。见 `ordered-library-identity.json`。
+
+`Measure-OrderedOpening.ps1` 核对发行引擎 `37E308BB`、同一序章存档种子、渲染设置、25 项采样器清单和两份宿主管线库。两轮均启用受固定顺序保护的静态采样器缓存，沿用 Series S、720p → 1080p DLSS Quality，关闭帧生成。在各自前 30 秒前台 3D 实显中，原库为 4.07 FPS，补齐库为 9.97 FPS，P95 由 516.82 降至 200.55 ms。首次 3D 距启动分别为 97.49 和 94.78 秒。窗口内第一条周期日志的待建 PSO 数为 830 和 49，但补齐组仍有一次约 1.22 秒的帧间隔。两轮按原库、补齐库顺序执行，启动时的系统状态可能随轮次变化。
+
+原库第 2357、2363 帧的手机正面几乎全黑，补齐组第 2404、2423、2447 帧可见白色边框和画面细节。补齐组第 2324、2339 帧逆光双人的五官与衣物也更容易辨认，前一转场第 2309 帧仍有大片高光。上述为开场两轮的现场对照。见 `dg-20261202/opening-host-library-20261203/` 中的 `ordered-opening-preflight.json`、`opening-ab-20261203-184425-236.json` 及两份开场对照图。
+
+使用补齐库和同一 `37E308BB` 构建完成 `p2-ordered-library-full-20261203-185233-333` 的正式路线。第 2343 帧到隔离检查点写入共 826.30 秒，前台实显 15,231 个 3D 帧，平均 18.43 FPS，一秒峰值 32 FPS，P50／P95 为 50.04／83.86 ms。第 16014 帧步行到第 16399 帧开始抓捕前，35.59 秒平均 10.82 FPS，P95 为 116.93 ms。隔离 `SARC0015/v2` 写入后 10 秒有 288 个前台 3D 帧，进程以代码 0 退出。日志和 Windows 事件未记设备丢失、驱动重置或分配失败。整卡显存峰值 7,839 MiB，系统可用物理内存最低 637 MiB。
+
+监舍第 3643、5027 帧保留头发、衣料及背光地面细节。商店保留回忆段的直射高光，帧 15409 至 15600 的多张样本仍可辨店员和背光地砖接缝。完整路线第 2479 帧的手机外壳可见，屏幕内部仍很暗。商店第二次瞄准在前台提示仍出现后补发，命令时间和两张连续预览的匹配分数见 `shop-second-aim.json`。保留 84 张关键帧和相邻样本，清理 251 张归档图共 603.5 MiB。删减后正式报告重算一致。核对记录见该轮 `formal-route-audit.json`、`route-boundaries.csv`、`checkpoint-display.json`、`windows-stability-events.json`、`opening-neighbors.jpg`、`outdoor-boundaries.jpg` 和 `capture-retention.json`。
+
+### 实显慢帧与当前候选的管线库
+
+按连续的前台 3D 宿主呈现拆分帧间隔。`9D478377` 开场 30 秒有 89 个不短于 100 ms 的间隔，其中 99.49% 的时间在前一次 `Present` 返回之后、下一次调用开始之前。`Present` 调用自身的 P95 为 2.87 ms。补齐管线库的 `37E308BB` 开场 30 秒为 13.17 FPS，六次周期采样的待编 PSO 均为零。两轮的构建和库不同。这组对齐可界定耗时区间，单项收益仍以同构建对照为准。
+
+`37E308BB` 的室外步行段有 384 个连续 3D 呈现间隔，`Present` 调用的 P95 为 0.86 ms。七次渲染日志采样的待编 PSO 均为零，平均每帧的提交准备耗时范围为 36.0–41.6 ms，等待 GPU 为 28.6–47.2 ms，准备中的复制耗时为 20.1–24.4 ms。开场继续核对 PSO 就绪，室外沿现有输入和 720p → 1080p 配置核对提交准备、复制与 GPU 队列等待。见 `dg-20261202/texture-oom-recovery-20261203/native-present-timing.json`。
+
+纹理恢复候选 `EAA6D165` 已核对完整路线所用的 25 项采样器顺序和 36,771,862 字节宿主管线库。使用同一配置检查暖缓存索引，识别到 3,071 条预热记录。当前候选在 RTX 上的管线库命中、实显帧时间、枪店和密码锁同机位画质待实测。见同目录 `ordered-route-preflight.json`。
+
+### 画质优先的原生 25 FPS 验证
+
+以 RTX 5060 Laptop 的前台实显 3D 帧计算帧率，固定 Series S、1280 × 720 → 1920 × 1080 DLSS Quality，关闭帧生成。完整路线平均目标为 25 FPS，进一步目标为 30 FPS。白天背光路面应保留纹理，手机画面、枪店背光货架与布莱恩仓库密码锁应可辨。商店回忆段使用用户提供的主机画面校验原有高光。公开视频用于参考可见的材质和暗部层次，性能用本机重复测量。 [视频](https://www.bilibili.com/video/BV1nkkzzKEVr/) · [Darner 公开源码版本](https://git.gtahub.st/github/codefloe.com--TrustNo1--Darner/releases/tag/v2026.12.02.02)
+
+视频简介标注 Darner `12.02.02`、RTX 5070 Ti Laptop 12 GB、Series S、720p、DLSS Quality 和 3 倍帧生成。WTF 的固定路线记录关闭帧生成，并按实显 3D 帧统计。 [视频及测试说明](https://www.bilibili.com/video/BV1nkkzzKEVr/)
+
+`EAA6D165` 写入隔离检查点 `SARC0015/v2` 并正常退出。首个前台 3D 帧到检查点平均 14.91 FPS，一秒峰值 30 FPS，P50／P95 为 50.44／116.35 ms。检查点后的 10 秒为 26.5 FPS。连续监舍帧可辨人物衣料、墙砖和头发，商店可辨暗处柜台细节。抓捕前的画面归档达到上限，缺少该处的连续截图。见 `p2-native25-baseline-eaa-20261203-231829-882/native25-baseline-audit.json` 和 `baseline-key-overview.jpg`。
+
+候选 `872ABBD9` 延后回收仍被描述符或上传队列引用的旧 mip 纹理，并修复无格式纹理布局查询。隔离运行另外试用了批量回收描述符引用和按实测成本合并写监视范围。这两项性能开关在常规启动配置中默认关闭。资源、描述符、布局和写监视共 161 项测试通过，描述符默认路径再复核 5 项。 [Darner 纹理回收提交](https://git.gtahub.st/github/codefloe.com--TrustNo1--Darner/commit/3b2560f4ff45ca36bb707a734c39b7acf5ab4655) · [cool_fox 描述符回收改动](https://github.com/DoubleGhosty/cool_fox/pull/203)
+
+候选和基线分别使用 145,194,656 与 36,771,862 字节的宿主管线库，固定相同采样器登记顺序。开场 30 秒前台 3D 实显为 10.10 和 3.60 FPS，P95 为 233.16 和 500.21 ms。两轮构建和库均有差异，单项开关的收益仍需同构建复测。候选开场仍短时发白，第 2370、2413、2449 帧可辨人物、衣料和背光室内陈设。见 `p2-native25-darner-quality-opening-20261203-234343-594/opening-native25-comparison.json` 和 `darner-opening-visual-review.jpg`。
+
+同一候选的枪店接近测试从 `SARC0015/v21` 的住处副本开始。旧路线的初始机位未匹配，随后按前台画面出门并走上街道。屋外门廊、树荫下的路面和送货车仍可辨材质，两段各 15 秒的街道移动实显分别为 13.07 和 13.67 FPS。教堂附近数辆车呈鲜绿色，成因待定位。该轮在到达店内机位前正常退出，Windows 日志没有记录设备、驱动及进程相关故障。自适应写监视在实测中调整了合并间距，收益待同场景开关对照。见 `p4-native25-darner-gunshop-20261203-234923-012/gunshop-approach-audit.json` 和 `gunshop-approach-visual-review.jpg`。
+
+用相同候选和补齐库进行完整复测时，第 2537 帧的手机正面近黑。基线第 2369 帧在相近机位可读出应用文字。两帧同一屏幕选区的 8 位亮度 P99 分别为 23 和 205。现场读数覆盖实显结果，仍需核对屏幕材质输入、相关绘制的宿主管线及超分前输出。见 `p2-native25-darner-quality-full-20261204-001448-583/opening-phone-pose-comparison.jpg` 和 `opening-phone-pose-comparison.json`。
+
+完整复测的 8 处场景定位帧均与前台 3D 实显对齐。第 2284 帧至新写入的 `SARC0015/v2` 实测 867.10 秒、15,760 个 3D 帧，平均 18.18 FPS，一秒峰值 32 FPS，P50／P95 为 50.05／99.97 ms。要求同一宿主帧同时记录绘制和 DLSS 时平均 15.64 FPS。室外步行段为 9.80 FPS，P95 为 133.49 ms。检查点后的 10 秒为 24.30 FPS。平均帧率仍低于 25 FPS 目标。进程正常退出，系统及渲染日志无设备丢失、驱动重置或分配失败。整卡显存峰值 7,832 MiB，系统物理内存余量最低 434 MiB。见该轮 `native25-candidate-audit.json`、`checkpoint-display.json` 和 `windows-stability-events.json`。
+
+监舍第 5772–5980 帧可辨人物和走廊表面。店内第 13961 帧起可辨背光地砖和招牌，窗边直射高光保留。进店初期第 13584–13870 帧的暗部与物件颜色仍有异常。室外第 16710–17156 帧保留路面接缝，逆光人物细节有丢失。枪店内和布莱恩仓库密码锁仍待同机位验收。见 `darner-full-route-contact.jpg` 和 `darner-store-and-outdoor-contact.jpg`。
+
+相同候选、启动参数和宿主管线库的两次测试，开场 30 秒分别为 10.10 和 18.53 FPS。对应的五次周期采样分别有 66、45、35、20、2 项待建 PSO，以及全部为零。该波动纳入后续单项性能开关对照。见 `opening-same-build-repeat.json`。
+
+同源码诊断构建 `19331D24` 的六张手机近景可辨外壳与玻璃，屏幕文字仍无法读取。对应窗口内已记录的跳过原因全部属于关闭 BVH 时省略的光追相关通道。日志按时段汇总，手机绘制和材质绑定仍需逐帧确认。见 `p3-native25-darner-phone-drops-20261204-003931-074/opening-phone-drop-audit.json` 和 `opening-drop-contact.jpg`。
+
+### 光照贴图的直接复制
+
+实验开关 `VICTORY_DIRECT_LIGHT_COPY=1` 对完整且尺寸、层数和 mip 数一致的二维 `R32_UINT → R9G9B9E5` 光照贴图使用一次 D3D12 `CopyResource`。同一绘制既写光照源又读取别名时，写入纹理和采样纹理仍各自保持状态，采样沿用已复制的内容。其他格式和布局使用已有的缓冲区路径。 [D3D12 格式重解释](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copyresource#reinterpret-copy) · [cool_fox 光照视图方案](https://github.com/DoubleGhosty/cool_fox/pull/205)
+
+RTX 5060 Laptop 与 WARP 的调试层各核对了 15 种二维、阵列和 mip 布局、2,112 个采样点。直接复制回读与着色器采样及计算期望逐位一致。WARP 开关两侧各通过 28 项资源回归；RTX 5060 上的单项回归覆盖同一列表的首次光照复制、未分配临时目标的释放和同址更换格式后的回退。见 `dg-20261202/light-copy-resource-20261204/` 的 `probe-rtx5060.log`、`probe-warp.log` 和 `resource-*-direct*.log`。
+
+发布候选 `9D77A2B7` 在隔离目录走完固定路线，沿用 `872ABBD9` 的暖种子、输入和 Series S、720p → 1080p DLSS Quality 配置，帧生成关闭。启动清单新增 `VICTORY_DIRECT_LIGHT_COPY=1`。监舍和办公室一带每帧约有 60–70 次直接复制。第 2118 帧至新写入的 `SARC0015/v2` 共 884.12 秒，前台实显 16,233 个 3D 帧，平均 18.36 FPS，一秒峰值 32 FPS，P50／P95 为 50.05／83.76 ms。要求同一宿主帧同时记录绘制和 DLSS 时平均为 17.14 FPS。室外步行为 10.23 FPS，P95 为 116.90 ms，检查点后的 10 秒为 29.30 FPS。进程正常退出，渲染日志和 Windows 事件中无设备丢失、驱动重置或分配失败。见 `p2-native25-direct-light-copy-full-20261204-010034-081/direct-light-native-audit.json`。
+
+上一轮平均为 18.18 FPS，P95 为 99.97 ms。两轮的帧时间和各场景边界有波动，尚无同二进制反序复测。商店回忆仍有原有直射高光，室外留档可见接缝及植被，背光衣物仍暗。枪店与仓库锁还需在相应机位验证。候选维持实验开关。
+
+同源诊断构建 `5BC6D68E` 在第 90 次 DLSS 调度的输入与输出各回读一个 FP16 小区域。同帧白色外壳和玻璃裂纹均可见，应用文字在超分输入中已经缺失。两侧手机选区的线性亮度 P99 分别为 0.2324 和 0.2092，手部对照为 2.5131 和 2.3947。第 2312–2363 帧在连续的手机机位留档中均看不到应用文字。见 `dg-20261202/light-copy-resource-20261204/phone-stages/sampler-20261204-012150-053/dlss-colour-pair.jpg`、`dlss-colour-pair.json` 和 `phone-diag-series.jpg`。手机应用画面的源纹理及绘制仍待定位。
+
+同一诊断二进制与暖种子下设 `VICTORY_RELEASE_DYNAMIC_REFS=0`，保留原动态描述符的资源引用。第 144 次 DLSS 调度前后仍只显示手机玻璃与外壳，手机选区的线性亮度 P99 为 0.2317 和 0.2059。两次测试中的帧号和镜头姿态略有差异，均复现了应用文字缺失。见 `p3-native25-direct-light-phone-refs-retained-20261204-012649-638/run.txt` 与 `dg-20261202/light-copy-resource-20261204/phone-stages/refs-retained-20261204-012648-540/` 的阶段回读。
+
+三轮共清理 1,071,197,132 字节的重复缓存、非关键截图和可重建测试输出。完整路线保留 93 张留档，重算后正式报告的 SHA-256 相同。两组手机 FP16 回读、日志和隔离存档均已保留。见 `dg-20261202/light-copy-resource-20261204/storage-cleanup-receipt.json`。
+
+### 手机应用纹理与屏幕材质
+
+构建 `3A7B5A14` 通过前台机位触发三帧命令记录。第 2330 帧的录制区间有 38 条命令写入同一张 512×1024 的 `R8G8B8A8_UNORM_SRGB` 纹理。第 170 次 DLSS 调度的输入仍缺手机应用文字。见 `dg-20261202/phone-source-20261204/commands-20261204-013812-145/target-writer-review.json`。
+
+构建 `56A79FFC` 只回读符合该尺寸及格式的目标。第 2343、2344 个客体呈现处得到同一目标的两份回读，RGBA 字节一致，所有 alpha 均为 255。离屏图可读出应用图标、地图线和暂停提示。邻近的实显第 2341 帧只能看到手机玻璃与外壳，第 154 次 DLSS 调度的输入也无这些图文。应用界面的生成已确认，下一阶段核对屏幕材质取样的资源、描述符和相应提交的写入顺序。见 `dg-20261202/phone-source-20261204/target-20261204-014342-714/phone-source-vs-screen.jpg`、`target-writer-review.json` 与 `dlss-colour-pair.json`。
+
+构建 `980A5BF0` 在两轮里都读到了字节一致的离屏界面。分别取 `VICTORY_JOIN_PARTS=8` 和 `1`，其余画质、暖种子与诊断开关相同。两轮在呈现处检查的宿主描述符槽分别为 119100 和 70064，各自指向刚回读的同一张 GPU 纹理且没有上传等待。第 119 和第 138 次 DLSS 的画面仍缺应用内容。两次现场一轮手机整体偏暗，一轮可见外壳和玻璃，界面均未恢复。描述符检查发生在呈现处，屏幕材质绘制时的动态索引和纹理状态另验。见 `dg-20261202/phone-source-20261204/binding-20261204-015157-520/` 和 `join1-20261204-015508-135/` 的 `*-target-slots.txt` 与 `dlss-colour-pair.jpg`。
+
+同一配置的完整路线日志按宿主呈现时钟切分。直拷候选的室外步行区间，提交线程耗时中位数为 91.90 ms/帧，副本刷新为 20.55 ms/帧，发送命令列表为 1.20 ms/帧。每帧刷新检查中位数有 8,073 项无需复制，GPU 队列空档与提交工作重叠 26.85 ms/帧。上一构建对应数值为 97.40、22.30、1.30 和 26.90 ms/帧，以及 8,344 项无需复制。这些计时窗口有重叠。见 `dg-20261202/phone-source-20261204/matched-route-submit.json`。
+
+四轮诊断均正常退出。保留 118 张关键留档、命令和绑定记录、六份 SHA-256 相同的源纹理回读，以及超分前后样本。清理 1,403,543,889 字节的重复缓存和可重建产物，源纹理与实显对照引用的原图仍可用。见 `dg-20261202/phone-source-20261204/storage-cleanup-receipt.json`。
+
+构建 `422CB06A` 使用同一暖缓存、同一隔离配置测试手机离屏目标的资源状态。对照在写入列表结束和呈现处均为 `RENDER_TARGET`（`0x4`）。实验轮在列表结束追加 40 次状态转换，呈现处确认 `PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE`（`0xc0`）。两轮的应用纹理 RGBA8 字节一致，超分输入和连续实显均仍缺应用文字。窗口仅覆盖手机近景，列表尾部的读状态转换对这次文字缺失不足以生效。见 `dg-20261202/phone-state-20261204/state-probe-review.json` 和 `state-probe-display.jpg`。[D3D12 资源状态说明](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12)
+
+构建 `3092F7C3` 在手机近景回读六个 G-buffer 附件。批处理设为 `2` 的第 2348 个客体呈现和设为 `0` 的第 2423 个客体呈现均在 `CS_GenerateMaterialMasks` 读取的第六个颜色附件上看到手机图文。两轮 `CS_ApplyCombinedDeferred` 的 FP16 场景颜色在同次调度前后均不见图文，邻近的第 97 与 158 次 DLSS 调度输入仅显示玻璃与裂纹。客体帧号和 DLSS 调度号来自各自的记录点。两轮均正常退出，关闭间接绘制批处理未恢复图文。该镜头已确认界面进入材质缓冲，仍需追踪材质进入 FP16 场景颜色的过程。见 `dg-20261202/phone-state-20261204/material-20261204-021449-576/` 和 `unbatched-20261204-021957-729/` 的 `material-probe-review.json` 与 `material-lighting-screen.jpg`。
+
+构建 `BB2E5B41` 单独对照 `VICTORY_LIST_KEEP_FAST=1` 与 `0`。第 2491、2438 个客体呈现附近的材质附件均保有手机地图，两轮的 `CS_GenerateMaterialMasks` FP16 裁片在各自调度前后逐字相同，同轮分别与第 91、220 次 DLSS 输入逐字相同。延迟合成的输入输出仍不见图文。关闭快速资源保留的第 2430–2478 帧共九张归档画面可见玻璃裂纹，屏幕选区的 8 位亮度 P99 为 38–45。见 `dg-20261202/phone-state-20261204/masks-20261204-022840-958/` 和 `keep0-20261204-023619-527/` 的 `material-probe-review.json` 与 `material-lighting-screen.jpg`。
+
+原先第 2369 帧可读出手机内容的 `EAA6D165` 用相同隔离配置分别加载 145,194,656 字节补齐库和原用的 36,771,862 字节宿主管线库。两轮均正常退出。补齐库第 2606–2642 帧和原库第 2611–2696 帧中，连续近景均只有玻璃及裂纹，屏幕选区的 8 位亮度 P99 分别为 41–49 和 50–59。原第 2369 帧同区为 205。已记录的宿主管线首次绑定中，两轮共同新增的程序与仅可读轮出现的程序都未命中第 2348 帧直接读取第六个颜色附件并绑定到 FP16 颜色目标的集合。首次绑定无法说明单个绘制的覆盖范围及 GPU 执行结果。该问题在旧构建和原库组合中也可复现。见 `dg-20261202/phone-state-20261204/phone-library-comparison.jpg`、`phone-library-comparison.json` 和 `phone-first-pso-bind-review.json`。
+
+八轮短测均正常退出，Windows 稳定性事件查询无匹配项。已验证保留 324 张归档关键帧、回读和对照引用，清理 3,311,868,405 字节的重复缓存、非关键截图及可重建字节码。见 `dg-20261202/phone-state-20261204/storage-cleanup-receipt.json` 和 `storage-followup-cleanup-receipt.json`。
+
+第 2385 个客体呈现的资源日志确认，720p 材质分类目标以客体格式 118 和深度及 UAV 标志创建，宿主以 D24S8 和两个可写副本模拟。手机选区的 3,404 个像素具有同一深度码 6144，模板码均为 1。D3D12 直接队列时间戳把材质掩码、延迟光照合成和第 111 次 DLSS 输入排在同一宿主 FP16 纹理上。该调度的 DLSS 输入仍缺图文。命令清单显示的 `flags=0x2` 来自宿主的深度纹理。见 `dg-20261202/phone-depth-20261204/probe-0-20261204-025647-112/`。[D3D12 GPU 时间戳](https://learn.microsoft.com/en-us/windows/win32/direct3d12/timing)
+
+构建 `D15F933F` 对材质第 24 类的实际间接绘制回读格子掩码、像素着色器调用数和通过深度测试的样本数。手机横跨的四个格子的掩码均为 `0x21000001`。两次 `ebe3cfbb7f589b5a` 各取到 180 个输入顶点和零个通过样本。邻接的两次 `2df9f97cd6586068` 分别通过 27,510、27,622 个样本，两次均改写手机选区的全部 3,404 个 RGB 像素。第一对裁片的线性亮度 P99 从 0.2316 降至 0.0090，第二对从 0.2354 降至 0.0095。同一镜头第 157 次 DLSS 输入可见玻璃裂纹，图文仍缺失。见 `dg-20261202/phone-depth-20261204/tiles-20261204-030723-819/tile-draw-review.json` 和阶段裁片。[D3D12 绘制查询](https://learn.microsoft.com/en-us/windows/win32/direct3d12/queries)
+
+构建 `761F833C` 在第 2376 个客体呈现的两次实际绘制中读取第六个 G-buffer 附件和 GPU 曝光常量。附件的 RGBA8 字节仍可还原手机地图，按该像素着色器的共享指数编码解包后，选区自发光线性亮度 P99 均为 0.0001198。两项曝光系数的乘积分别为 0.99999993 和 1.00000006。该帧命令记录中有 561 次绘制把同一资源设为第六个颜色输出，跨 12 个列表。手机图文损失仍需追踪发光编码的写入方，并与可读帧比较。见 `dg-20261202/phone-depth-20261204/radiance-20261204-031605-436/emission-readback-audit.json` 和 `material-lighting-screen.jpg`。
+
+发行候选 `70C0751A` 在深度与 UAV 组合资源的两种视图间复用一次宿主资源查询，其余纹理跳过该查询。与 `9D77A2B7` 固定等同的启动参数和暖缓存，以 720p → 1080p DLSS Quality、关闭帧生成实显复跑。从首个可辨认 3D 画面至新写入首个检查点的 873.63 秒，平均 16.69 FPS，峰值 32 FPS，P50／P95 为 50.17／100.11 ms。上一轮为 18.36 FPS 和 P95 83.76 ms。室外步行平均 10.04 FPS，上轮为 10.23 FPS。本轮新检查点写入后 10 秒有 285 个前台 3D 帧，正常退出，系统事件查询无匹配项。检测到系统可用物理内存低点 329 MiB，上一轮为 583 MiB。两轮时间不同，单次结果仅用于决定暂缓采用此方案。见 `p2-native25-depth-lookup-full-20261204-032204-654/depth-lookup-native-audit.json` 和各段截图。
+
+Darner 的 `a080db6` 在 GPU 上确认房间光照均值和采样点就绪。本地实现保留录制前的 CPU 快速判断，并在漫反射、镜面反射及雾的着色器内检查真正的 GPU 就绪状态。四项漫反射合成输入在 RTX 5060 Laptop 与 WARP 上逐像素对照。均值未完成和点采样未完成时，原帧 `0x74020100` 被旧实现降为 `0x00442211` 或 `0x641a0d06`，新实现均逐位保留。就绪后及显式常量光照两种输入的新旧输出逐位相同。该结果覆盖间接光初始化，枪店和仓库门锁的实显验证单独进行。见 `dg-20261202/phone-depth-20261204/ambient-readiness/`。[Darner 间接光提交](https://git.gtahub.st/github/codefloe.com--TrustNo1--Darner/commit/a080db6bb6cdd40eec543224ee65ebd4a6bf8e81)
+
+带 GPU 就绪检查的隔离构建 `01E25577` 正常完成开场短测。前台第 2322–2370 帧的十张近景仍只有手机外壳和裂纹。三个列表实际改写同一 G-buffer 资源上手机选区的全部 3,404 个像素。三次写入后的解包亮度 P99 依次为 0.0001198、0.002341、0.002331，前两次写入的结果与紧随其后的材质合成读回逐位相同。35 个候选着色器均通过离线 DXIL 验证。包含第六个颜色导出的实测列表分别还有 15、22、22 条候选绘制记录。命令录制帧计数可能比同列表 GPU 回读标签前后错一帧。见 `dg-20261202/phone-depth-20261204/ambient-writers-20261204-034351-056/gbuffer-writer-audit.json`、`gbuffer-target5-writers.json` 及 `p3-native25-phone-ambient-writers-20261204-034352-199/phone-near-view.jpg`。
+
+构建 `6D6569F5` 在第 2456 个客体呈现捕获 16 对逐绘制读回。仅 `909d7b7af414d9e0` 的两次间接网格绘制改写手机选区，各覆盖全部 3,404 个像素。写入后的线性亮度 P99 分别为 0.003232 和 0.003231，第一份与紧随其后的材质合成输入逐位相同。该着色器第六个输出的 DXIL 数据流包含三个动态纹理采样。从 `s0+688` 材质缓冲，以 `u14`、`u14+16`、`u14+24` 为字节偏移读取描述符索引。下一次同帧对照可用这三个位置核对宿主实际纹理及亮度编码。该轮正常退出。见 `dg-20261202/phone-depth-20261204/material-draw-20261204-035432-203/gbuffer-writer-audit.json` 与 `writer-output5-slice.json`。
+
+构建 `70C0751A` 的室外段有 41 个约一秒的队列统计窗口。每帧中位数为提交线程仍在工作时队列空闲 25.8 ms、缓冲刷新 21.2 ms、实际发送列表 1.3 ms。每帧刷新项中位数 9,535，其中 8,316 项检查后无需拷贝。`9D77A2B7` 同段分别为 26.8、20.7、1.2 ms。深度查询改动已撤回。提交性能排查优先核对刷新前检查的重复工作及其排序约束。见 `p2-native25-depth-lookup-full-20261204-032204-654/outdoor-submit-comparison.json`。
+
+保留照明就绪检查的发行候选 `2028CD8E` 按启动器的发行编译参数构建并通过版本检查。9 项间接光测试通过，实显证据来自上面的两个隔离诊断构建。枪店、仓库门锁与完整路线帧率待在候选上复测。见 `dg-20261202/phone-depth-20261204/ambient-ready-release-build-receipt.json` 和 `ambient-readiness/ambient-tests-tests.log`。
+
+复核 `909d7b7af414d9e0` 的动态描述符，录制时材质记录 `u14+24` 指向 736×1280 sRGB 纹理。采样所在列表之前的 `3bfe730f7e24ee1a` 绘制使用 736×1280 Y 和两张 368×640 色度平面生成该纹理。其余两个索引分别指向 4×4 及基础级为 256×256 的 BC1 视图。见 `dg-20261202/phone-depth-20261204/material-slots-20261204-040317-199/frame-2435-ops.txt`。
+
+构建 `106FE313` 以相同暖缓存和配置分别取得手机可读、近黑两种结果。两轮在上述 YUV 绘制前后均从 736×1280 RGB 目标读到清楚的标志及地图。可读轮还读到了账号停用提示，实显桌面有大片高光。近黑轮的视频目标保有标志，前台手机仍近黑。两轮实显手机选区的 8 位亮度 P99 分别为 206 和 28。对应网格绘制写入的线性自发光 P99 分别为 5.33598 和 0.000119773，双方的写入与紧随其后的材质合成输入逐位一致。两轮视频内容处于不同播放位置。仍需在相同视频内容和机位下核对材质取样、输入常量与编码。见 `dg-20261202/phone-depth-20261204/phone-readability-pair.json`、`phone-display-pair.jpg` 和两轮的 `phone-video-stages.jpg`。
+
+本轮按校验值清理重复缓存和部分非关键截图，共 3,429,553,255 字节。保留固定路线前台画面、近景样本、阶段回读、测试日志和隔离存档。见 `dg-20261202/phone-depth-20261204/` 下各轮的清理记录。
+
+用同一隔离构建 `6411B308` 对照手机实际使用的 736×1280 sRGB 纹理的宿主资源状态。对照轮第 2350–2351 帧的宿主追踪为 `RENDER_TARGET`（`0x4`），绘制清单未记录该动态纹理的局部读状态。实验轮在生成纹理的列表尾部加读状态转换，第 2434–2435 帧呈现处记录到 `PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE`（`0xc0`）。实验轮第 2443、2454、2465 帧的手机仍近黑。两轮各两次材质绘制读取的 1×1 FP32 曝光纹理均为 `(0.0009765625, -10, -10, 0)`。这项状态对照尚未恢复手机内容，试验开关保持隔离。见 `p3-native25-phone-source-state-0-20261204-042316-607/renderer.log`、`p3-native25-phone-source-state-1-20261204-042616-158/phone-source-state-review.jpg` 及对应阶段回读。[D3D12 资源状态规则](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12)
+
+在同一次手机材质绘制里，视频纹理的描述符已有当前副本。另一张 1024×1024 BC1 材质输入在三次极暗采样中仍挂着旧的 128×128 资源，当前副本尚未就绪。较早的一张暗帧也曾绑定当前的 256×256 副本。后续需核对实际纹理数据和发布时点。见 `dg-20261202/phone-depth-20261204/phone-slot-residency-comparison.json`。
+
+进一步检查发光像素着色器的 DXIL 数据流。1024×1024 BC1 采样参与最终目标编码的部分位，打包前的发光量则读取视频、4×4 BC1 色彩输入和缓冲中的亮度乘数。可读与暗帧的六个对应 CPU 乘数样本都约为 0.003906，最大相对差约 0.008%。还需读取同一 draw 实际使用的 GPU 值和视频采样结果。见 `dg-20261202/phone-depth-20261204/phone-light-dataflow-audit.json`。
+
+加入 16 字节的同列表回读后，`79CF0E3D` 的第 2292 帧再次显示暗手机。两次写入手机自发光的 draw 绑定了当前的 256×256 BC1 副本。实际 GPU 亮度乘数分别为 0.00391106 和 0.00391078，与各自录制时的 CPU 值相差不到 0.015%。视频生产者写入同一纹理后约 10.76–11.52 ms，两个 draw 的自发光 P99 仍只有 0.00271–0.00311。视频目标可读，前台触发帧的手机仍近黑。下一轮核对视频和 4×4 色彩纹理的取样，以及自发光编码。见 `dg-20261202/phone-depth-20261204/phone-light-words-20261204-051754-060/phone-light-words-audit.json` 和 `phone-light-words-review.jpg`。
+
+构建 `62C996B3` 的诊断版从第 2315、2316 帧各回读一次手机材质实际取样。两次各有 3,404 个像素，GPU 使用的动态纹理槽一致，UV 均在有效范围。对同一张视频纹理按 sRGB 解码后做线性取样，参考值与 GPU 取样的 RGB 平均绝对误差为 0.0057–0.0059。前台手机仍近黑，两次写出的自发光线性亮度 P99 都约为 0.00234。用于制作探针的原宿主着色器与暖缓存中的版本逐字节相同，诊断版由 Windows SDK 验证。见 `dg-20261202/phone-depth-20261204/phone-material-samples-20261204/capture-20261204-053442-538/phone-sample-audit.json`。[DirectX Shader Compiler 接口](https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/dxcapi.h)
+
+同一构建在第 2369 帧把有效 BC1 色彩乘数按奇偶像素列切换为原值和 1。两次绘制分别匹配到 1,398 和 1,403 对视频颜色近似的相邻像素。两次自发光亮度差的中位数均为 0，绝对差 P99 小于 0.00005。该镜头的色彩乘数在回读中量化为 1，归一化后手机仍近黑。见 `dg-20261202/phone-depth-20261204/phone-material-samples-20261204/capture-20261204-054046-122/phone-sample-audit.json`。
+
+确认手机选区走材质第 24 类后，去掉会被光照读取的诊断输出，回到原宿主着色器，只对奇数列的自发光乘数加 32 倍诊断增益。第 2459、2460 帧各有 849 对颜色匹配的相邻像素。两帧的第六个 G-buffer 附件中，这些像素对的增益中位数均为 32 倍。第 2460 帧有 849 对像素继续通过 `2df9f97cd6586068` 的光照合成，配对的超分前线性亮度中位数由 0.00530 升至 0.00767，实显手机仍近黑。全部其他材质输出沿用原着色器。早一轮把分支标记写入其他材质附件，其合成结果受该标记影响，本段数据来自移除标记后的单变量对照。见 `dg-20261202/phone-depth-20261204/phone-material-samples-20261204/capture-20261204-055741-624/phone-emission-audit.json` 和 `phone-emission-comparison.png`。
+
+同一暖缓存中的光照合成 DXIL 已按字节核对。它读取打包自发光，并在前后两处使用同一缓冲中的两个比例值。第 2460 帧实际读取的比例乘积约为 1。用回读的 G-buffer 内容计算相加模型，预期线性亮度差的中位数为 0.002316，实际为 0.002305。逐对响应比的中位数为 0.993，个别像素还受其他光照分量影响。这组样本中，自发光变化传到了合成颜色，手机仍缺少足够可见的图文。见同一采集目录的 `phone-emission-hdr-model.json`。合成着色器的校验记录在上级目录的 `composition-native/verified-cache-entry.json`。
+
+本组隔离短测固定 Series S、720p → 1080p DLSS Quality、帧生成关闭。五次均正常退出。后续按同一视频内容对齐可读帧与近黑帧，核对第 24 类合成从材质取值到输出颜色的缩放。枪店、仓库密码锁及纯黑路面仍各需对应机位的同帧证据。
+
+### 12 月 4 日材质描述符与原生路线复测
+
+视频的公开试看在约 00:15 能看到屋檐下蓝色墙板和门框纹理，暗处仍保留材质层次。视频简介列出 Darner 12.02.02、RTX 5070 Ti Laptop 12 GB、720p、DLSS Quality 和三倍帧生成。WTF 的室外背光复测使用 720p → 1080p 实显及帧生成关闭设置。第 16773–16937 帧可见铺装和花坛，背光人物和阴影里的部分表面仍压得很黑。商店回忆段继续使用主机画面校验高光。见 `p2-native25-ahead-control-full-20261204-043807-598/ahead-control-street-and-checkpoint.jpg`。 [Darner 视频](https://www.bilibili.com/video/BV1nkkzzKEVr/)
+
+参考 Foxhound `8e6b4c24`，等待加载的 UINT、SINT 纹理和模板缓冲整数视图使用对应组件类型的空 SRV。普通色彩材质沿用原来的占位。RTX 上 56 项描述符测试和 WARP 上的整数空视图回归测试通过，根启动器所用发行功能编译成功。隔离引擎为 `BE6D2EF8`。同一 Foxhound 提交也修复了预上传失败仍被当作成功的问题，手机对照及本地完整路线未记录该分支的预上传失败。 [Foxhound 源码改动](https://github.com/readmet3xt-lab/foxhound/commit/8e6b4c246bc6061db82a5c41ac33c5ee699322d5) · [D3D12 空 SRV](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createshaderresourceview)
+
+写监视区间查找候选 `5C07A7FE` 通过 41 项写监视测试。单线程合成测试在构建 256 个区间并查询 10,000 次时，耗时中位数由 1.1430 ms 降至 0.0718 ms，命中数一致。开场实机出现驱动设备挂起 `0x887A0006` 并退出，补丁和微基准已归档，发布源码已撤下这项优化。见 `dg-20261202/refresh-ahead-index-20261204/watch-query-index.patch`、`watch-tests.log` 和 `ahead-lookup-bench.csv`。
+
+同配置旧版 `2028CD8E` 到达首个检查点，实显 3D 平均 18.60 FPS、一秒峰值 32 FPS，P50／P95 为 50.04／83.70 ms。室外步行 10.19 FPS，P95 为 117.06 ms，检查点后 10 秒平均 27.90 FPS。原始自动检查将 49 条延迟上报的 WER 记录列入运行窗口，逐条核对所附转储均早于本轮。渲染日志和系统事件没有本轮设备丢失或分配错误。见 `p2-native25-ahead-control-full-20261204-043807-598/ahead-control-native-audit.json` 和 `ahead-control-stability-review.json`。
+
+用 `BE6D2EF8` 只切换纹理刷新是否等待内存映射，两个 40 秒前台开场样本平均为 12.05／11.93 FPS，P95 为 150.15／167.44 ms，进程均正常退出。两轮各四张手机近景的 8 位亮度 P99 为 50–58／49–57，图文依然难以辨认。等待轮的第 2513、2526、2542、2563 帧另出现酒吧女服务员脸部偏红。见 `p3-native25-typed-null-texture-wait-20261204-050505-515/texture-wait-a-b.json` 和 `texture-wait-a-b.jpg`。
+
+### 12 月 4 日部分映射内存写回复测
+
+参考 Foxhound `de5ac0d1`，标题内存中的复制目标跨过未映射页时，WTF 按目标地址分段，保留空洞之后仍已映射的部分。原实现的 Windows 回归在第一个 4 KiB 空洞后留下旧值。修正后，四处离散的已映射页收到各自偏移的内容，范围外字节保持原值，源端未映射部分按原规则填零。默认复制、内核复制及预查目标映射模式的回归通过。见 `dg-20261202/shadow-material-sparse-20261204/before-sparse-copy.log`、`after-sparse-copy.log` 与 `after-ask-*-kernel-copy.log`。[Foxhound 写回复现与修正](https://github.com/readmet3xt-lab/foxhound/commit/de5ac0d1)
+
+对序章室外、门口过渡和手机的 40 份线性色彩回读逐像素检查，共 51,997,630 个像素，RGB 中没有发现 NaN 或无穷值。13 份回读存在 RGB 全零像素。枪店与布莱恩仓库的纯黑复现仍待同帧确认。见 `dg-20261202/shadow-material-sparse-20261204/nonfinite-material-stages.json`。
+
+用原运行日志固定显存用量及预算，只将正的渲染目标预留减去 512 MiB。在 81 个固定路线纹理拒绝窗口中，10 个按该模型可留出至少 64 MiB 的准入余量。枪店接近段及布莱恩城区的对应数目为 9／185 和 20／126。三轮这些候选窗口中，实际本地显存使用均低于当时 DXGI 预算。这是采样快照的静态对照，纹理恢复、帧时间及场景切换显存峰值仍需实测。见 `dg-20261202/shadow-material-sparse-20261204/texture-target-reservation-model.json`。
+
+
+隔离发行构建 `EB8EAFB4` 按 Series S、720p → 1080p DLSS Quality、关闭帧生成完成固定路线。从第 2417 帧到首个隔离检查点，826.13 秒内有 15,477 个前台 3D 帧，平均 18.73 FPS，一秒峰值 33 FPS，P50／P95 为 50.02／83.69 ms。室外步行为 10.53 FPS，检查点后的 10 秒为 27.70 FPS。八个机位与实际宿主帧对齐，隔离进程以 0 退出，系统事件未记录设备、驱动或进程故障。原生 25 FPS 平均目标仍待达成。第 15858 帧保留商店回忆段的直射高光和暗处地砖，第 16351 帧的背光衣物与路缘还是偏黑，第 2498 帧的手机图文仍不可辨。见 `p2-native25-sparse-material-full-20261204-062113-026/sparse-material-native-audit.json`、`route-boundaries.csv` 与 `checkpoint-display.json`。
+
+针对内存重映射，再把部分复制的回退改为先读到最多 64 KiB 的宿主缓冲，随后使用已有的受保护写回。新增的同一回归场景也从仅记录在运行时视图表中的源页读取。默认及内核复制两种路径、预查开关两侧均通过。最后一次修改后的发行引擎为 `D53303DA`，见该目录下 `after-safe-sparse-copy.log`、`after-safe-ask-*-kernel-copy.log` 与 `runtime-safe/receipt.json`。
+
+室外步行时首次记录 11 槽动态描述符分配失败，紧接着 Streamline 报告显存超预算。按 QPC 对齐，背光衣物已很暗的第 16351 帧早于首条分配警告约 0.88 秒。后续复测需要单独统计描述符失败和同帧被跳过的绘制。见 `p2-native25-sparse-material-full-20261204-062113-026/outdoor-descriptor-warning-alignment.json`。
+
+用 `D53303DA` 从同一隔离存档和暖缓存分别运行 2 GiB 与 1.5 GiB 纹理之外的渲染目标预留。首次 DLSS 后第 10–70 秒，实显 3D 平均分别为 15.43／13.92 FPS，P95 为 117.21／150.15 ms。本地显存采样峰值为 6,245／6,402 MiB，纹理因准入等待的窗口分别为 11／12 与 10／11。两轮手机近景仍近黑。两轮均正常退出，测试按 2 GiB、1.5 GiB 的顺序进行。见 `dg-20261202/shadow-material-sparse-20261204/target-reserve-opening-ab.json` 和 `target-reserve-phone-comparison.jpg`。
+
+### 12 月 4 日动态描述符回收对照
+
+`EB8EAFB4` 的首条实际表绑定跳过日志比首条分配警告晚 27.73 秒。前者最接近实显第 16655 帧，最近归档图为第 16653 帧。第 16351 帧已出现背光衣物发黑。旧日志未单独记录根 SRV 或 UAV 分配重试失败。见 `dg-20261202/descriptor-retirement-20261204/legacy-descriptor-visual-alignment.json`。
+
+隔离构建 `835A7087` 通过 70 项描述符测试。`VICTORY_TRACE_DYNAMIC_DESCRIPTORS=1` 记录可用槽少于申请量、有足够散槽但缺少连续空间、等待后重试成功及实际绑定跳过。`VICTORY_RELEASE_TABLES_ON_FENCE=1` 在确认 GPU 完成并检查设备状态后先归还已完成列表的动态槽。客体回写及通知沿用原顺序。两侧均固定 262,144 个动态槽和 737,855 个游戏槽，避免改变静态材质索引覆盖。见同目录 `runtime/receipt.json` 和 `descriptor-tests.log`。[D3D12 描述符表更新时序](https://learn.microsoft.com/en-us/windows/win32/direct3d12/advanced-use-of-descriptor-tables)
+
+提前回收轮在室外首次失败时有 3,977 个可用槽，179 槽的表因没有连续空间无法分配。累计记录 4,165 次连续空间不足、3,093 次重试成功及 461 次绑定跳过，跳过的绑定包含图形和计算管线。失败时仍有足够的分散槽位。第 2511 帧手机近黑，第 15810 帧背光衣料已经很暗，两帧早于本轮首次分配失败。商店回忆段的窗边和白衣保留主机参考中的直射高光。见 `p2-descriptor-fence-1-trace-full-20261204-070915-059/descriptor-pressure.json` 和 `route-boundary-proposals.jpg`。
+
+同轮按八个实显机位核对。第 2344 帧至隔离检查点共 839.46 秒，平均 17.33 FPS，一秒峰值 31 FPS，P95 为 100.01 ms，室外步行平均 10.50 FPS。检查点写入后的 10 秒窗口有 283 个前台 3D 帧，边界恰落在无新 3D 的一次呈现。按同一计时起点复核 12 秒，336 个前台 3D 帧通过检查。该轮正常退出，无设备丢失、驱动重置或内存分配失败。见 `native-descriptor-audit.json`、`checkpoint-display.json` 和 `checkpoint-display-12s.json`。
+
+同一构建恢复原回收顺序后，完整路线平均 19.43 FPS，一秒峰值 32 FPS，P95 为 99.79 ms。室外步行平均 10.23 FPS，检查点后 12 秒平均 28.25 FPS。4,113 次分配失败均有足够的分散槽位，4,085 次重试成功，14 次绑定跳过。两轮室外进度和帧时间有自然波动。第 2494 帧的桌面可见花纹，手机图文仍不可读。当前源码已撤下提前回收试验，保留分配诊断。见 `p2-descriptor-fence-0-trace-full-20261204-072713-211/native-descriptor-audit.json` 和 `descriptor-pressure.json`。
+
+候选 `759470E3` 增加可选的 `VICTORY_DYNAMIC_BEST_FIT=1`。申请时选用能容纳整张表的最小连续区间，归还后合并相邻空闲区间。GPU 尚在使用的槽位和仍在解除资源引用的槽位都保持不可分配。静态槽与动态槽的数量沿用对照轮。开关两侧各通过 71 项描述符测试，覆盖跨字边界的部分释放、归还顺序、重叠释放及保留较长空闲区间。见 `dg-20261202/descriptor-retirement-20261204/descriptor-best-fit-*-tests.log` 和 `runtime-best-fit/receipt.json`。
+
+最小连续区间轮完成固定路线，平均 16.44 FPS，一秒峰值 29 FPS，P95 为 100.08 ms。室外平均 9.65 FPS，P95 为 133.56 ms。碎片导致的失败由 4,113 次降至 650 次，另有 1,607 次失败时空槽总量已经不足。第一次失败只剩两个可用槽，同时有 18,251 槽正在解除引用。绑定跳过由 14 次增至 271 次。第 2365 帧手机偏蓝发亮，仍无法读出图文。第 14998 帧可见路面接缝，背光衣料仍偏黑。候选改动已撤回，保留测试构建和 `best-fit-tested.rs`。见 `p2-descriptor-best-fit-full-20261204-074550-216/native-descriptor-audit.json` 及 `descriptor-pressure.json`，以及 `dg-20261202/descriptor-retirement-20261204/route-setting-comparison.json` 和 `descriptor-route-visual-comparison.jpg`。
+
+手机短测采用原分配和回收顺序，通过已有的 `VICTORY_WALLS_TRACE=1` 记录小尺寸 GPU 回写。16 字节和 80 字节回写各收到 820 条，值均有限。第 2423、2435、2447、2459、2471 帧的手机仍不可读，邻近的 16 字节回写有连续变化。此前材质绘制处取到的 1×1 曝光值 `(0.0009765625, -10, -10, 0)` 没有出现在这组回写中。需要追踪回写结果到材质实际读到的曝光纹理之间的转换。见 `p3-phone-exposure-short-20261204-080315-832/phone-readback-audit.json` 和 `phone-readback-overview.jpg`。
+
+回退两项实验后的源码仅保留诊断。发行构建 `3BE036E1` 通过版本检查及 70 项描述符测试。采集时在 `VICTORY_LOG` 中启用 `victory_gpu::descriptor::host=info` 和 `victory_gpu::draw=info`，并设 `VICTORY_TRACE_DYNAMIC_DESCRIPTORS=1`。首次隔离试跑沿用了旧日志筛选，在开场后正常结束。随后两个回收对照使用同一套完整筛选。见 `dg-20261202/descriptor-retirement-20261204/trace-only-tests.log` 和 `runtime-trace-only/receipt.json`。
+
+验收后清理这几次隔离运行中与暖缓存或管线库逐字节一致的副本，共 944,174,823 字节。保留实显帧、日志、回读及隔离存档。见 `dg-20261202/descriptor-retirement-20261204/storage-cleanup-receipt.json`。
+
+Old Wolf v0.2.8 的夜间手机改动源于 VIctory-LITE。原项目把过高的间接光下限归零，并调整间接光估算和调色后的阴影提升。本机手机复现时的间接光下限已为 0，且发光量在超分前已偏低。两处需要按各自机位的曝光和材质输入对照。[Old Wolf 发布记录](https://github.com/bymsec/victory-rx580/releases/tag/v0.2.8) · [VIctory-LITE 调整](https://github.com/vix0e0e/VIctory-LITE/commit/f234022)
+
+### 12 月 4 日手机黑屏与纹理视图复用
+
+Darner 视频的设置面板显示 Series S、720p → 1080p DLSS Quality、光追关闭、3× 帧生成，显卡为 RTX 5070 Ti Laptop 12 GB。取第 26、82、435 秒可见基础渲染分别为 33.6、23.7、34.8 FPS，屋檐下的蓝色墙板仍可区分。WTF 用暗部材质可辨作为画面对照，并按本机关闭帧生成后的实显计时。该视频中的硬件和场景与本机固定路线不同。见 `dg-20261202/bili-BV1nkkzzKEVr-20261203/video-review.json`。[Darner 实机视频](https://www.bilibili.com/video/BV1nkkzzKEVr/?t=26)
+
+隔离构建 `485CAC77` 的第 2375 帧同时显示手机 RydeMe 标志、地图和桌上菜单。第 2381 帧相隔 0.817 秒，手机图文消失，白色外壳、人物和菜单仍可见。按各帧的屏幕内缘取样，8 位亮度 P99 从 151.7 降至 43.5。同轮两次曝光绘制读取的测光 G 分量为 1531.49 和 1543.05，游戏录制常量中的曝光上下限均为 −10。GPU 写入的曝光为 `(0.0009765625, -10, -10, 0)`，两次输出与另一帧历史输入的宿主资源标识交替对应。见 `dg-20261202/phone-exposure-producer-20261204/exposure-transition-audit.json` 和 `phone-transition.jpg`。
+
+命令清单和同列表 GPU 时间戳确认，像素程序 `00fae01469d3945d` 生成两张 1×1 曝光纹理。`a133bf0a24aff410` 生成 4096×1 曝光补偿曲线，`e622b718b6d9b057` 写入 1×1 测光值。两份曲线在 4,096 个采样点上全部有限。四个离线重译样本与正式路线使用的缓存逐字节相同。录制时读取的 CBV 与 GPU 纹理回读分别标记，避免把录制计数当作最终显示帧号。见同目录 `verified-translations.json` 和 `capture-1/`。
+
+随后用 `1E585CEF` 短测两次。第一轮侧脸触发未命中，前台第 2282、2290 帧仍可见只有裂纹的手机。第二轮捕获 16 对材质绘制，有 9 次覆盖手机选区的 3,404 个像素，G-buffer 自发光亮度 P99 为 0.0001196–0.003226。实际 GPU 亮度乘数约为 0.003907，曝光纹理值与前一轮一致。仍缺配准的可读帧材质回读和同一列表中的视频纹理副本。三轮隔离进程均以 0 退出。见 `capture-2/trigger-miss.json`、`capture-3/phone-sequence-gpu-audit.json` 和各轮 `test-stop.json`。
+
+Foxhound 的 `8e6b4c24` 提醒需要核对等待上传时保留的纹理视图。WTF 的默认复用路径曾将相同地址、相同资源描述的 BC7 线性和 sRGB 视图视作同一个已显示视图。现在复用前检查视图格式、维度、通道映射和切片，仍允许兼容视图补齐 mip。渲染目标和深度目标仅允许沿用同一资源的兼容视图。新增回归在旧实现上失败，修正后本机 74 项描述符测试通过。发行构建 `6ECB6B55` 由 `Build-Launcher.ps1` 生成。见 `texture-sampling-regression-before.log`、`texture-sampling-fixed-descriptor-tests.log` 和 `runtime-srv-compatibility/receipt.json`。[Foxhound 纹理视图改动](https://github.com/readmet3xt-lab/foxhound/commit/8e6b4c24)
+
+`6ECB6B55` 以 Series S、720p → 1080p DLSS Quality、关闭帧生成实显跑完八个机位。首个画面至隔离检查点的 949.68 秒内共显示 16,391 个 3D 帧，平均 17.26 FPS，一秒峰值 33 FPS，P50／P95 为 50.10／100.01 ms。室外步行平均 10.64 FPS、P95 117.43 ms。检查点写入后 10 秒继续显示 285 个有效 3D 帧，进程以 0 退出，系统事件查询无设备、驱动或进程故障。对应基线为全程平均 19.43 FPS、室外 10.23 FPS。两轮使用同样的存档种子、暖缓存和渲染配置，机位之间的剧情等待时长有差异。见 `p2-srv-compatible-retention-full-20261204-084558-709/srv-retention-route-audit.json` 和 `checkpoint-display.json`。
+
+新版第 2448、2483 帧仍有开场人物细节延迟，第 2537 帧能看见手机玻璃而图文仍不可读。商店第 14852–17270 帧可见主机参考中的窗边强高光，柜台和室内地砖仍有层次。室外第 17704 帧铺地接缝可辨，背光衣物的纹理依然难读，且早于本轮首次动态描述符分配失败。该轮记录 283 次绑定跳过，基线为 14 次。当前画面和 25 FPS 平均目标均待达成。见对应运行目录的 `candidate-outdoor-review.jpg`、`descriptor-pressure.json`，以及 `dg-20261202/phone-exposure-producer-20261204/candidate-route-overview.jpg`。
+
+后台纹理上传的录制报错原会进入成功回调。现将未提交的失败任务交回常规图形列表，重新标记仍等待同一描述符的槽。已提交批次须确认 GPU 栅栏，设备移除时走宿主错误处理。故障注入验证了失败通知、晚到回调、原槽重新排队和常规图形列表上传。旧描述符键的回调不会重新排队已经被替换的视图。本机 74 项描述符和 3 项后台上传测试通过，WARP 的 3 项后台上传测试也通过。完整路线实测采用只含视图兼容性改动的 `6ECB6B55`。见 `dg-20261202/phone-exposure-producer-20261204/upload-ahead-*`。[Foxhound 上传回退](https://github.com/readmet3xt-lab/foxhound/commit/8e6b4c24) · [D3D12 栅栏完成值](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue)
+
+包含两处修正的 `85BB6C82` 由根目录启动器脚本生成。本机与 WARP 各通过 74 项描述符测试和 3 项后台纹理上传测试。此前 WARP 的一个偏移缓冲区测试在批跑时失败，单项和最终批次均通过。最终候选按同配置开场短测，首次 DLSS 后 50 秒内实显平均 15.90 FPS、一秒峰值 28 FPS、P95 116.73 ms，随后正常退出。餐厅第 2522–2915 帧可见五官、头发和衣料，背光双人仍偏黑，第 2380、2423 帧的手机仍缺图文。短测期间未触发后台上传失败。该候选的完整路线、枪店和两处门锁继续等待实显验收。见 `p3-srv-upload-fallback-opening-20261204-091130-243/opening-display-audit.json` 和 `dg-20261202/phone-exposure-producer-20261204/srv-upload-opening-review.jpg`。
+
+本组共清理了 1,310,962,108 字节的重复缓存及中间截图。包含首次检查点的完整路线保留 96 张原始帧。每轮保留配置、日志、阶段回读和隔离存档。见同目录 `verified-cache-cleanup.json`、`verified-final-cache-cleanup.json` 和 `route-frame-retention.json`。
+
+### 12 月 4 日作坊密码锁与夜间露台
+
+在隔离构建 `7AF60C12` 下，从 `SARC0015/v48` 自动档的夜间酒吧设置「为布莱恩收租」路线点，走到月石精品店并触发任务。此处夜间手机仍可见轮廓，但联系人难以辨认。另从该轮生成的 `v54` 隔离档重走，加载后天色为白天，精品店门口的手机提醒可以阅读。进入作坊后又录到了手机玻璃清楚、图文消失的画面。见 `dg-20261202/keypad-repro-20261204` 下两轮动作与关键帧。两轮的天色、机位和手机页面有差异。
+
+同一作坊门锁连续选择 1、4 和 0，未选中的按键能辨认，当前选择的按键矩形失去数字并连续变黑。操作输入有效，实际解锁后进入作坊并触发后续任务。主机路线画面中的显示窗发绿，选中键有白色描边。WTF 的显示窗与描边均未正常出现。用户提供的仓库全黑截图对应另一把锁，仍需推进到仓库机位复测。[同机位主机画面](https://www.gta6heists.com/assets/missions/collect-brians-rent/gta-6-collect-brians-rent-backroom-keypad.webp)
+
+选中 1 时，锁面在光照输入、光照输出、DLSS 输入和输出均已缺数字。GPU 时间戳与纹理标识对齐前三次回读，第 10538 个宿主呈现对应 DLSS 第 8255 次执行。下一次录制采到的 `s0+584` 底色中，选中键中心 80 个像素全部 RGB 为零，邻近未选中的 4 与 0 仍有数字。对应录制的 `s0+1264` 自发光附件也缺少屏幕和按键的亮度。下一次测量追踪在该区域写入这些附件的 draw 和纹理绑定。见 `keypad-20261204-101504-927/workshop-keypad-audit.json` 与对照图。
+
+夜间精品店柜台的 40 秒实显样本平均 25.75 FPS，一秒峰值 30 FPS，P95 50.47 ms。同一运行接近精品店的 65 秒露台样本平均 12.58 FPS，P95 100.35 ms。均为固定 Series S、720p → 1080p DLSS Quality、关闭帧生成。柜台录制中，人物和货物的主要细节一直保留在光照前后及 DLSS 回读中。此前夜间路沿回读已有底色，最暗区域的线性亮度中位数在光照前为 0.000482，进 DLSS 时为 0.000496。路沿这组 GPU 回读与触发时的桌面镜头有位移。两处短测与固定路线指标各有独立时段，性能验收仍待达成。见 `keypad-20261204-095742-343/boutique-fps.json`、`boutique-stage-audit.json` 和 `keypad-20261204-093510-244/bar-stage-audit.json`。
+
+从 `v58` 隔离档的后续探针成功跳过第一次电话，进入店内后仍需重新完成店员互动。该轮在记录锁面绘制前失去前台，正常退出。五轮均有关闭记录。清理 1,000,975,593 字节经 SHA-256 验证的重复缓存，保留启动配置、帧时间、关键帧、阶段回读和隔离存档。见 `verified-cache-cleanup.json` 与 `verified-render-cache-dedup.json`。
+
+### 12 月 2 日同源构建实显复测
+
+实显对齐构建 `DB0F5E3F` 与 `805FD1BF` 使用相同产品源码，在独立副本接入宿主呈现计数和帧标记。设备上确认同一采样器指纹及 3,071 条补编记录。实测使用 RTX 5060 Laptop 8 GB、Series S、720p → 1080p DLSS Quality，关闭帧生成。见 `dg-20261202/build-receipt.json` 和 `warm-seed-check.stdout.log`。
+
+`p2-dg-formal-warm-20261202-191412-489` 首次记录 DLSS 为启动后 89.15 秒。第 2282 帧近黑，第 2315 帧仍缺头，到第 2323 帧（105.13 秒）可辨认人物和餐厅空间。以第 2323 帧至首次检查点共 849.61 秒统计，前台 3D 实显平均 16.25 FPS，峰值 32 FPS，P50／P95 为 50.14／100.12 ms。第 14412 帧恢复步行至第 14813 帧进入抓捕，39.00 秒平均 10.28 FPS，P95 133.12 ms。隔离 `SARC0015/v2` 写入后 10 秒采到 293 帧前台 3D，期间无失焦、失败呈现或捕获间隙。整卡显存峰值 7863 MiB，系统可用物理内存低点 245 MiB。日志与 Windows 事件查询未记录设备丢失或分配失败。关窗后超时，脚本结束该隔离进程。正式检查器因 `VICTORY_D3D12_DRED=faults` 将本轮标为诊断样本。正式复测须把该变量置空，并继续核对开场缺头、阴影和退出。见 `trace-metrics.json`、`outdoor-timing-audit.json`、`formal-route-audit.json`、`checkpoint-display.json` 与 `test-stop.json`。
+
+以上一轮生成的 25,605,512 字节宿主管线库做开场对照，其他运行参数和隔离存档相同。首次 DLSS 后 30 秒，首次空库／已有库／再次空库的实显为 2.97／16.20／13.67 FPS，P95 为 533.66／116.69／133.73 ms。已有库与再次空库的起始可用物理内存为 14,517／14,974 MiB。后一对照的首个 DLSS 为启动后 87.20／87.70 秒，收益主要见于开场帧时间。见 `p2-dg-appwarm-opening-20261202-193408-243/application-library-opening-ab.json` 和 `p2-dg-driverwarm-opening-20261202-193900-053/without-app-library-reverse-control.json`。
+
+在 `2412F340` 基础上只替换 mip 发布分支得到诊断构建 `078C898D`。旧暖记录仍匹配该构建的 `75c7a5c67eb1aa7a`。同期用当前工作区编出的启动器 `7A12EC13` 使用 `9a6976c2da33a06a`，同一份旧记录下已就绪项为 0，发布构建需按实际指纹准备缓存。两份索引检查见 `dg-20261202/mip-launcher/warm-index-*.log`。
+
+`p2-dg-bc7-mip-warm-20261202-223957-348` 加载了原 25,605,512 字节宿主管线库，关闭 GPU 回读、DRED 和帧生成。启动期间桌面恢复操作，测试在取得前台前停止。隔离进程通过窗口关闭命令以代码 0 退出，本轮无可验收的 3D 帧率及检查点。保留日志、配置和新生成的诊断文件，核对 SHA-256 后清理约 158 MiB 的重复缓存。见该轮 `run.txt`、`close-request.json`、`test-stop.json` 和 `cache-duplicate-cleanup.json`。
+
+`p2-dg-bc7-mip-warm-20261202-224455-394` 使用 `078C898D` 和同一暖缓存重新走完全程，系统事件和渲染日志无设备丢失、驱动重置或分配失败。隔离 `SARC0015/v2` 写入后连续 10 秒记录 158 个前台 3D 帧，进程正常退出。第一张有 3D 场景的留档为启动后 96.05 秒的第 2314 帧，第 2334 帧仍显示逆光双人低模。第 2360 帧可见手机玻璃裂纹、手和袖口，第 2376 帧（111.77 秒）已能辨认正脸、头发和餐厅。首次 DLSS 实显后 30 秒为 5.10 FPS，同期六次日志采样记录的待建 PSO 中位数为 259.5。
+
+第 2314 帧至新检查点共 945.89 秒，诊断平均 13.36 FPS，一秒峰值 26 FPS，P50／P95 为 66.74／116.97 ms。第 4826–4887 帧失焦约 4.7 秒，整轮未通过正式帧率验收。室外恢复步行的第 13211 帧至第 13601 帧前，全程前台 46.07 秒，平均 8.47 FPS、P95 166.59 ms，均未达门槛。两端在相邻留档画面内移动时，平均仍为 8.46–8.52 FPS。整卡显存峰值 7854 MiB，系统可用物理内存最低 481 MiB。商店第二次瞄准按确认的提示补发，动作和时间另见 `shop-second-aim.json`。
+
+与上一轮诊断相比，两次室外统计均无待建 PSO，本次提交耗时中位数为 64.4 ms，上一轮为 94.45 ms。提交线程等待 GPU 的中位数为 1.9 ms 和 40.75 ms，队列里没有本进程工作时的中位数为 46.5 ms 和 35.7 ms。两轮的宿主管线库起始状态和 DRED 不同，这些数据用于定位耗时。店内第 10481、10543、11771 帧均可见柜台后的规则斑块，阴影地砖接缝和原有直射高光仍可辨认。见当前轮的 `formal-route-audit.json`、`foreground-and-outdoor-audit.json`、`opening-foreground-metrics.json`、`route-anchor-review.jpg` 和 `checkpoint-display.json`。
+
+同源的 `2412F340` 对照 `p2-dg-bc7-only-control-20261202-230630-864` 共 943.91 秒，全程前台，平均 13.11 FPS、一秒峰值 24 FPS，室外平均 7.91 FPS、P95 183.50 ms。隔离检查点写入后 10 秒记录了 166 个前台 3D 帧，正常退出，系统事件和渲染日志均无稳定性故障。该轮在第一次瞄准后自行推进，未补发第二次瞄准。开场待建 PSO 中位数为 0，系统提交余量最低 360 MiB。这些运行状态的差异限制全程帧率的单变量比较，两轮均低于目标。两轮的日光和地砖暗部可比，柜台玻璃后第 11737、11771、11805 帧持续有规则斑块，对照的第 10921、10951、10981 帧可见柜台内部。见原候选目录中的 `counter-glass-mip-comparison.jpg` 和 `mip-publication-comparison.json`。
+
+将 mip 视图的发布改到产生对应内容的实际上传提交。上传完成时可立即发布同一描述符版本，在途时等该提交完成，随后用于检查的命令列表被丢弃也能发布。D3D12 WARP 回归经过实际上传和队列绑定，覆盖就绪内容及模拟未完成提交两种条件。见 `dg-20261202/mip-order-test/after-upload/test.log`。以上两轮的留档按开场、路线锚点、相邻帧和检查点保留，清理了 595 张非关键截图，约 1.42 GiB。删减后两份帧率报告重算一致。
+
+后续诊断构建 `2DC1942E` 使用实际上传的提交号发布相同内容的 mip 视图。商店柜台的第 10843、10876、10909 帧均可见玻璃后的海报，前一候选的规则斑块未再出现，直射高光仍可见。监舍第 3396 帧转身时可辨认脸部和头发，第 3463 帧可见制服印字。室外第 13005、13028、13117 帧背光卫衣仍偏黑，该组现象和枪店、仓库门锁的全黑尚需相应阶段回读。见 `p2-dg-bc7-mip-upload-20261202-233735-639/counter-glass-mip-three-way.jpg` 和 `route-anchor-review.jpg`。
+
+同轮首次 DLSS 呈现在启动后 117.48 秒。第 2911 帧可见大块尖角和人物剪影，第 2915 帧（120.71 秒）人物近景可辨认，眼周仍有块状错误。第 2918 至 2934 帧的多张样本近白，第 2954 和 2986 帧可见黑色横块。首次呈现后 30 秒平均 1.57 FPS，P95 3267.00 ms，五次采样有 294–335 条待建管线。旧宿主管线库 SHA-256 一致且成功加载。这些数据确认运行时管线就绪仍有差异，尚未把开场画面或整轮帧率差值归因于 mip 修正。见 `opening-boundary-review.jpg` 和 `opening-foreground-metrics.json`。
+
+从第 2915 帧到首个检查点 998.02 秒均在前台，实显平均 11.82 FPS、峰值 26 FPS，P50／P95 为 66.87／133.42 ms。翻栏后第 13005 帧至第 13385 帧前，平均 8.27 FPS、P95 166.49 ms。隔离 `SARC0015/v2` 写入后 10 秒记录 199 个前台 3D 帧，正常退出。未发现设备丢失、驱动重置、分配失败或无效呈现。整卡显存峰值 7852 MiB，系统可用物理内存最低 399 MiB，系统提交余量最低 280 MiB。全程和室外帧率均未过线。按机位保留 103 张原始帧，清理 291 张非关键截图（745,631,900 字节），清理前后正式报告的 SHA-256 相同。见该轮 `formal-route-audit.json`、`checkpoint-display.json` 和 `archive-cleanup.json`。
+
+根目录 `Build-Launcher.ps1` 生成候选 `D3C12B80` 并通过命令行版本检查，五项描述符发布测试通过。发布候选的管线指纹为 `9a6976c2da33a06a`，对诊断构建的 3,071 条就绪记录命中为零。实显帧率和连续画面来自上述诊断构建，发布候选需用匹配缓存复测。见 `dg-20261202/mip-upload-launcher/build-receipt.json` 与 `warm-index.stdout.log`。
+
+cool_fox `821654fe` 在 DXGI 共享显存占用达到预算的 85% 时收紧上传与预取。两轮的共享显存最高分别为 7972 和 7858 MiB，最小预算均为 17538 MiB。Mandy 的独立发送线程在其路线 A/B 中降低约 1–2 ms 的帧时间，本机两轮室外发送列表的中位数为 1.8 和 1.9 ms，准备提交时队列空闲的中位数为 23.70 和 25.55 ms。后续优先对齐提交前的录制和内存刷新。 [cool_fox 共享预算](https://github.com/DoubleGhosty/cool_fox/commit/821654fe9a9910566723e0834306977af91c2469) · [Mandy 发送线程](https://github.com/ProjectLeonida/mandy/commit/83046a713f555db1a8f6d47d2c5746a48409568c)
+
+加载管线库后，第 2499 帧可见手机玻璃裂纹、手部及袖口。第 2352、2369 帧逆光双人的脸依旧近黑。用第 2352 帧作为阶段采集参考，`p4-indirect-role-interior-1-20261202-194713-964` 的机位匹配最高为 0.423，未取得同帧阶段回读。本轮该探针最多归档 32 张桌面图，预览在达到上限后继续更新。见 `capture-20261202-194713-862/trigger-results.txt`。
+
+
 构建 `7A58FA0B` 对一个 624 × 352 的同帧 FP16 区域采样。每一对图像在同一命令列表上分别取自相关绘制或调度前后。第 13915、13967 帧室外卫衣选区各 900 个像素，在普通材质方向光、无方向光及已采到的湿润、水下变体前后 RGB 均逐位一致。`CS_ApplyCombinedDeferred` 将该选区的线性亮度中位数从 0.28445／0.41776 提至 0.29032／0.42297。旧第 14508 帧命令清单确认四个 `PS_ResolveDeferred` 变体与角色前向材质使用同一颜色目标，后续优先核对这些变体的实际写入以及前置间接光。命令清单的记录顺序会跨列表交错，回读对按同一列表及同一姿态核对。见 `p4-scene-writers-20261201-060418-024/scene-writers.json` 和 `repo-baked-material-20261130/terrace-earlier-writer-names.json`。
 
 `p4-scene-writers-20261201-060418-088` 正常退出，Windows 稳定性查询无匹配事件。新检查点写入后 10 秒有 184 个前台 3D 帧。平台两次回读之间的 10 秒前台样本为 9.20 FPS，P95 为 149.74 ms。该轮在较早的室内移动时出现约四秒失焦，用于光照诊断。性能开关的收益另以无回读前台路线测量。
@@ -419,6 +985,8 @@ WTF 已适配 cool_fox `6f633e4` 的着色器转译索引。在每次转译中�
 隔离构建 `7C81BA5D` 用直接队列 GPU 时间戳排列第 2381 帧的 11 份颜色回读。全部来自同一宿主纹理，手机侧脸在各次回读中姿势一致。材质掩码、局部光、延迟光照合成及前向列表依次位于 DLSS 输入前。该前向列表前后选区的 219,648 个 RGB 像素逐字相同。首个匹配绘制为模式 3，剔除开关位未启用，掩码绑定格式与探针预期不符，本帧没有掩码回读。餐厅机位未捕获，采集后段发生失焦，进程正常退出。结果验证了颜色回读的排序方法，阴影过暗的目标机位仍需测。见 `p4-scene-gpu-order-opening-20261201-100136-932/scene-gpu-order.json`、`scene-gpu-order-2381.jpg` 和 `forward-scene-depth.json`。
 
 第 2381 帧的侧脸、卫衣及窗户选区单独核对亮度。卫衣从无方向局部光后 0.07342 降到延迟光照合成前 0.04143，合成后回升到 0.04464，并与同帧 DLSS 输入的中位数一致。期间侧脸从 0.16413 上升到 0.16914。卫衣降幅约 44% 的区间位于 DLSS 前约 5.49 至 2.42 ms。该区间尚缺直接回读。旧开场命令记录中，扩散与散射程序、天空程序和皮肤次表面散射曾绑定同一 FP16 颜色输出，录制记录不能证明它们写入了第 2381 帧的卫衣。见 `scene-writer-2381-regions.jpg` 和 `repo-baked-material-20261130/opening-scene-bound-writers.json`。
+
+按 GPU 时间戳复核三个开场样本，第 2330、2381、2393 帧的 DLSS 输入各采到 219,648 个有效像素，中央选区均无 RGB 全零像素。第 2381 帧在该输入中有 1,151 个像素的线性亮度不超过 0.01，其中 908 个在上述未直接采样的区间跨过阈值。第 2393 帧的餐厅天花板清黑发生在该帧的 DLSS 输入之后约 62 ms，不能用于解释该帧的阴影。枪店和密码锁的全黑区域仍需对照同帧材质与光照数据。见 `repo-baked-material-20261130/pre-dlss-zero-transitions.json`。
 
 开场排序诊断改用画面匹配确认「九个月前」和餐厅服务员，取消按秒数兜底触发，并在触发前校验 WTF 窗口仍在前台。回放六轮历史实显截图，含餐厅前台截图的五轮均正确匹配，最早在首次 DLSS 后 23.03 秒出现，早于旧窗口的 25 秒下限。失焦轮仅匹配到逆光双人，未标记餐厅。PowerShell 和 Python 语法核验通过，前台触发改动需实机复验。见 `repo-baked-material-20261130/scene-order-cue-replay.json` 和 `scene-order-cue-replay.jpg`。
 
@@ -636,7 +1204,7 @@ dmmchh 在 Windows 10 x64、Core i7-6850K、16 GB 单通道 DDR4-2133、RTX 2070
 
 以同一运行基线对照纹理、光影和室外帧时间，每轮只切换待验证的改动。先追踪阴影里的细节在哪个阶段丢失，同时用固定室外段采样定位慢帧。每处画质异常对齐输出帧、上游通道输入及对应的资源更新，确认缺陷最早出现的阶段后再改代码。优先采用已有清晰画面的同机位、同动作样本，供最终构建复测。
 
-1. **P4 阴影细节、门口曝光和反射。** 先固定「九个月前」逆光双人、餐厅服务员及铁丝网旁巷道的机位，检查连续帧中的面部、头发、衣料和路面细节。用少量同帧回读对齐 G-buffer、调色前颜色及超分输入、输出，定位阴影细节首次丢失的位置。分别对照间接光的深度绑定与资源状态修正，以及默认关闭的 `-SdrToneCurve`，同步测帧时间。商店回忆段用主机图核对高光分布，验收柜台、货架和地砖的背光材质。门口另采连续帧，记录曝光收敛时间。
+1. **P4 阴影细节、门口曝光和反射。** 先复现枪店货架和地板、布莱恩仓库锁面及正常玩法的路面发黑，再在「九个月前」逆光双人和餐厅服务员镜头检查面部、头发与衣料的连续帧。铁丝网实显按用户要求暂缓。用少量同帧回读对齐 G-buffer、调色前颜色及超分输入、输出，定位阴影细节首次丢失的位置。分别对照间接光的深度绑定与资源状态修正，以及默认关闭的 `-SdrToneCurve`，同步测帧时间。商店回忆段用主机图核对高光分布，验收柜台、货架和地砖的背光材质。门口另采连续帧，记录曝光收敛时间。
 
    DLSS Quality 与游戏原生 FidelityFX 均按 720p 输入、1080p 输出和关闭帧生成对照，同机位验证水面反射连续性。单次反馈和 `VICTORY_AMBIENT_SETTLE=250,3`（独立 `cool_fox-fork` 的 `53f23cf`）的旧画面可用于阶段定位。眼部另查材质输入和 `CS_RayMiss` 替代输出。反射通道 `06bb6e728c7c99bf` 日志报告找不到射线图或深度。先核对表 1 偏移 96 的 640 × 360 `R32_FLOAT` 输入、深度语义、投影和资源状态，再用玻璃和湿表面的连续帧验证。当前基线关闭 BVH 构建，单独开启曾以 `0xc0000005` 退出。先验证间接光和反射替代路径，再定位 BVH 失效阶段并测其画面、帧时间和显存影响。另见 [RTX 2070 SUPER 渲染对照](#rtx-2070-super-渲染对照)。
 
