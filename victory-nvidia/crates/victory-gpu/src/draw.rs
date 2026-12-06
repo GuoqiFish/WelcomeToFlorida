@@ -339,8 +339,25 @@ static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(N
 /// stay on `neutral()` (or their previous compatible view) until the dedicated
 /// upload list has finished executing on the host GPU.
 struct BakeSync {
-    publish: Vec<(u32, u64, u64)>,
+    publish: Vec<(u32, u64, u64, Option<u64>)>,
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+impl BakeSync {
+    fn finish(self, gpu: &crate::host::Host, list: &HostList, host: &crate::descriptor::host::HostHeap) {
+        if list.has_recorded_work() {
+            list.close();
+            gpu.execute_sync_internal(list);
+            list.reset();
+        } else if !self.publish.is_empty() {
+            crate::host::settle_for_fence();
+        }
+        for (index, handle, key, serial) in self.publish {
+            let _ = host.publish_uploaded_slot(index, handle, key, serial);
+        }
+        host.texture_views_remade();
+        host.texture_slots_flip();
+    }
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -552,6 +569,9 @@ pub(crate) struct State {
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
+    /// The tone draw's host table offsets: vertex slot 1, then pixel slots 0 and 1.
+    #[cfg(feature = "diagnostics")]
+    tone_table_bases: [Option<u32>; 3],
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
@@ -565,6 +585,8 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Fully bound read-only tables, by host heap, slot count and record hash.
+    shared_tables: std::collections::HashMap<(u64, u32, u64), SharedTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -592,11 +614,27 @@ impl Drop for State {
 
 #[cfg(feature = "diagnostics")]
 struct MaterialDrawCapture {
+    albedo: Option<This>,
     target: This,
     folder: &'static std::path::Path,
     frame: u64,
     name: String,
     phone_sample: Option<u32>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl MaterialDrawCapture {
+    fn attachments(&self, list: &HostList, phase: &str) {
+        let suffix = if let Some(albedo) = self.albedo {
+            let label = format!("{}-mrt0-{phase}", self.name);
+            list.capture_scene_colour(albedo, self.folder, self.frame, &label);
+            "-mrt5"
+        } else {
+            ""
+        };
+        let label = format!("{}{suffix}-{phase}", self.name);
+        list.capture_scene_colour(self.target, self.folder, self.frame, &label);
+    }
 }
 
 impl State {
@@ -617,6 +655,7 @@ impl State {
         }
         crate::descriptor::release_dynamic(&mut self.dynamic);
         self.fresh_tables.clear();
+        self.shared_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1040,12 +1079,13 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
-/// Experiment with new views of already allocated placed textures at the room line.
+/// Use new views of already allocated placed textures at the room line.
+/// `VICTORY_REUSE_RESIDENT_TEXTURES=0` leaves them in the old wait path.
 fn reuse_resident_when_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         reupload_when_full()
-            && std::env::var_os("VICTORY_REUSE_RESIDENT_TEXTURES").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_REUSE_RESIDENT_TEXTURES").is_none_or(|v| v == "1")
             && std::env::var_os("VICTORY_BAKED_VIEWS").is_none_or(|v| v != "1")
     })
 }
@@ -2039,8 +2079,8 @@ impl State {
             crate::list::ensure_state(list, self.depth as This, state);
         }
         #[cfg(feature = "diagnostics")]
-        if let [_, _, _, _, _, material] = self.targets.as_slice() {
-            list.note_gbuffer_writer(*material as This);
+        if let [albedo, _, _, _, _, emissive] = self.targets.as_slice() {
+            list.note_gbuffer_writer(*albedo as This, *emissive as This);
         }
         true
     }
@@ -2054,6 +2094,10 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.tone_table_bases = [None; 3];
+        }
         // The texture pass can read the depth target before the table walk.
         // Keep its shader-read state when the draw also tests that target.
         // Adapted from ProjectLeonida/mandy #2965.
@@ -2213,6 +2257,16 @@ impl State {
                 {
                     self.user.clear();
                     self.user.extend_from_slice(values);
+                    let tone_slots: &[(usize, u8)] = match stage.shader.hash.as_str() {
+                        "7affbd5bbaa830f3" => &[(0, 1)],
+                        "6318f669e4f17d65" | "7c649c422f6208e4" => &[(1, 0), (2, 1)],
+                        _ => &[],
+                    };
+                    for &(index, slot) in tone_slots {
+                        if let Some(table) = t.host.user_data.iter().find(|u| u.slot == slot && u.root == RootType::Table) {
+                            self.tone_table_bases[index] = Some(values[table.index as usize]);
+                        }
+                    }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
@@ -2604,6 +2658,10 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         let frame = crate::frame::current();
+        if host.buffer_frame.load(Ordering::Relaxed) == frame {
+            return Some(gpu);
+        }
+        let ordered = crate::host::submission_order::enabled().then(crate::host::submission_order::begin_pass);
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
@@ -2612,16 +2670,24 @@ impl State {
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
             list.refreshes_coming(move || {
-                crate::descriptor::with_heap(at, |heap| {
+                let found = crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
                     heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
                 })
                     .flatten()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if let Some(pass) = ordered {
+                    pass.queue_refreshes(&found);
+                }
+                found
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+            let found = heap_buffer_pass(heap, host, frame);
+            if let Some(pass) = ordered {
+                pass.queue_refreshes(&found);
+            }
+            for (shadow, from, to) in found {
                 shadow.refresh(list, from, to - from);
             }
         }
@@ -2715,6 +2781,7 @@ impl State {
                         continue;
                     }
                 }
+                let mut serial = item.upload_serial();
                 if sync.is_some() || origin != this_list {
                     let placed = crate::descriptor::host::placed_texture(&view);
                     if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
@@ -2744,10 +2811,24 @@ impl State {
                                 continue;
                             }
                         }
+                        if sync.is_some()
+                            && crate::resource::title_fills(resource)
+                            && !crate::resource::is_aliased(resource)
+                            && !crate::texture::host_wrote(resource as usize)
+                        {
+                            let Some(upload) = crate::texture::listed_upload_serial(list, resource, first)
+                                .or(serial)
+                                .or_else(|| crate::texture::matching_upload(resource, first).map(|(_, serial)| serial))
+                            else {
+                                host.restore_pending_list_flip(item);
+                                continue;
+                            };
+                            serial = Some(upload);
+                        }
                     }
                 }
                 if let Some(sync) = sync.as_deref_mut() {
-                    sync.publish.push((index, handle, key));
+                    sync.publish.push((index, handle, key, serial));
                 } else {
                     let _ = host.mirror(index, handle, true);
                 }
@@ -2944,7 +3025,7 @@ impl State {
                 readable(list, ResourceType::Srv, &view);
                 n[if shown { 2 } else { 5 }] += 1;
                 if !shown {
-                    sync.publish.push((index, handle, key));
+                    sync.publish.push((index, handle, key, None));
                 }
                 continue;
             }
@@ -2955,7 +3036,7 @@ impl State {
                     n[2] += 1;
                 } else {
                     n[5] += 1;
-                    sync.publish.push((index, handle, key));
+                    sync.publish.push((index, handle, key, None));
                 }
                 continue;
             }
@@ -2969,19 +3050,20 @@ impl State {
             n[if !shown { 3 } else if !had_copy { 4 } else { 7 }] += 1;
             // The pass recorded its upload on this list already (with
             // `BAKING`: read exactly at submission): nothing more to do.
-            if crate::texture::upload_listed(list, resource, first) {
-                sync.publish.push((index, handle, key));
+            if let Some(serial) = crate::texture::listed_upload_serial(list, resource, first) {
+                sync.publish.push((index, handle, key, Some(serial)));
                 continue;
             }
             let was_staged = crate::texture::is_staged(resource);
             let _ = crate::residency::take_staging_deferred();
-            crate::texture::UPLOAD_STAGED.set(false);
+            crate::texture::UPLOAD_STAGED.set(None);
             readable(list, ResourceType::Srv, &view);
+            let serial = crate::texture::UPLOAD_STAGED.take();
             let why = if crate::residency::take_staging_deferred() {
                 Some("its staging buffer was deferred")
             } else if crate::residency::upload_refused() {
                 Some("uploads are refused for a moment after the host ran out of memory")
-            } else if !crate::texture::UPLOAD_STAGED.get() {
+            } else if serial.is_none() {
                 Some("no upload was recorded (no console layout, an XOR mode, or no staging buffer)")
             } else {
                 None
@@ -2997,7 +3079,7 @@ impl State {
             if let Some(copy) = crate::resource::host_copy(resource) {
                 sync.keep.push(copy);
             }
-            sync.publish.push((index, handle, key));
+            sync.publish.push((index, handle, key, serial));
         }
         Some(n)
     }
@@ -3100,19 +3182,7 @@ impl State {
                     note_bake_sources(frame, n);
                 }
                 crate::texture::BAKING.set(false);
-                if bake_list.has_recorded_work() {
-                    bake_list.close();
-                    gpu.execute_sync_internal(bake_list);
-                    bake_list.reset();
-                } else if !sync.publish.is_empty() {
-                    crate::host::settle_for_fence();
-                }
-                for (index, handle, key) in sync.publish {
-                    let _ = host.publish_uploaded_slot(index, handle, key);
-                }
-                host.texture_views_remade();
-                host.texture_slots_flip();
-                drop(sync.keep);
+                sync.finish(gpu, bake_list, host);
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
@@ -3336,9 +3406,15 @@ impl State {
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let allow_pool = fill_free_pieces();
         let prefer_mips = !baking && (room || (allow_pool && sync.is_none()));
+        // Open before taking slots. A later recording may already see them as serviced.
+        let mut ordered = (!baking && crate::texture::prelude_uploads() && crate::host::submission_order::enabled())
+            .then(crate::host::submission_order::begin_pass);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }, prefer_mips));
+        if due.is_empty() {
+            drop(ordered.take());
+        }
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -3605,13 +3681,14 @@ impl State {
                     && resource[0] != 1
                 {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                    let copy = rest(1, || crate::resource::resident_placed_copy(address, resource));
+                    let first = crate::resource::first_mip(desc);
+                    let copy = rest(1, || crate::resource::resident_placed_copy(address, resource, first));
                     if copy.is_none() && allow_pool
-                        && partly.is_none() && crate::resource::first_mip(desc) == 0
+                        && partly.is_none()
                         && handle.zip(held_key).is_some_and(|(handle, key)| host.slot_still_at(handle, key))
                         && rest(6, || crate::residency::admit_texture_pass(required))
                     {
-                        let allocated = rest(1, || crate::resource::pooled_placed_copy(address, resource));
+                        let allocated = rest(1, || crate::resource::pooled_placed_copy(address, resource, first));
                         let pooled = allocated.is_some();
                         (allocated, pooled)
                     } else {
@@ -3658,8 +3735,7 @@ impl State {
                 break;
             }
             if let Some(copy) = &resident {
-                // Prevent the idle sweep from releasing it before the exact
-                // descriptor we inspected can be published after this list.
+                // Keep the allocation alive through recording and this list's work.
                 list.keep(&copy.texture);
                 static REUSED: AtomicU64 = AtomicU64::new(0);
                 static POOLED: AtomicU64 = AtomicU64::new(0);
@@ -3699,18 +3775,18 @@ impl State {
                 }
             });
             let bake_key = if sync_bake { upload_key } else { None };
-            // (`nothing`: the slot has nothing to bring up to date.)
-            let at_once = |nothing: bool| {
+            // Publish a slot whose view needs no title upload.
+            let at_once = || {
                 if resident.is_some() {
                     if let (Some(handle), Some(key)) = (handle, upload_key) {
                         // A new slot may still have a null view. Register it
                         // for late publication even if its texture is ready.
-                        host.texture_slot_show_after(list, index, handle, key);
+                        host.texture_slot_show_after(list, index, handle, key, None);
                     }
                     return;
                 }
                 if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
-                    HEAP_TEXTURE_NOTHING[3].fetch_add(u64::from(nothing), Ordering::Relaxed);
+                    HEAP_TEXTURE_NOTHING[3].fetch_add(1, Ordering::Relaxed);
                     shown(0, || {
                         let _ = host.mirror(index, handle, true);
                     });
@@ -3724,7 +3800,7 @@ impl State {
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
-                    at_once(true);
+                    at_once();
                     outcome(slot_outcome::NOTHING);
                     HEAP_TEXTURE_NOTHING[1].fetch_add(1, Ordering::Relaxed);
                     tells.tell(index, write, Told::Done(None));
@@ -3738,7 +3814,7 @@ impl State {
             }
             let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
             if !title_fills {
-                at_once(true);
+                at_once();
                 // a render target, a depth or unordered access texture: the host's own
                 outcome(slot_outcome::NOTHING);
                 HEAP_TEXTURE_NOTHING[2].fetch_add(1, Ordering::Relaxed);
@@ -3755,26 +3831,19 @@ impl State {
                 _ => 0,
             };
             let matching = if tabled { None } else { timed(2, || crate::texture::matching_upload(resource, first)) };
-            if let Some(submission) = matching {
+            if let Some(upload) = matching {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
                     }
-                    sync.publish.push((index, handle, key));
-                } else {
-                    if shows_other && let (Some(handle), Some(key)) = (handle, upload_key) {
-                        shown(2, || host.texture_slot_after_upload(index, handle, key, submission));
-                    }
-                    // Its bytes are in, or on the way there in a list before.
-                    if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                        if let (Some(handle), Some(key)) = (handle, upload_key) {
-                            shown(1, || host.texture_slot_show_after(list, index, handle, key));
-                        }
-                    } else {
-                        at_once(false);
-                    }
+                    sync.publish.push((index, handle, key, Some(upload.1)));
+                } else if (shows_other || late) && let (Some(handle), Some(key)) = (handle, upload_key) {
+                    // The matching upload belongs to an earlier submission.
+                    shown(if late { 1 } else { 2 }, || {
+                        host.texture_slot_after_upload(index, handle, key, upload, late);
+                    });
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let what = rest(2, || {
@@ -3811,15 +3880,19 @@ impl State {
             }
             let late = late && ahead.is_none();
             let _ = crate::residency::take_staging_deferred();
-            if let Some(view) = &view
+            let upload_serial = if let Some(view) = &view
                 && ahead.is_none()
             {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                crate::texture::UPLOAD_STAGED.set(None);
                 timed(3, || readable(list, sampled.kind, view));
                 crate::texture::PICKING.set(None);
-            }
+                crate::texture::UPLOAD_STAGED.take()
+            } else {
+                None
+            };
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
             // some materials.
@@ -3833,13 +3906,26 @@ impl State {
                 if let Some(copy) = crate::resource::host_copy(resource) {
                     sync.keep.push(copy);
                 }
-                sync.publish.push((index, handle, key));
+                let serial = upload_serial.or_else(|| crate::texture::listed_upload_serial(list, resource, first));
+                if serial.is_none() && !crate::resource::is_aliased(resource) && !crate::texture::host_wrote(resource as usize) {
+                    served = false;
+                    tells.tell(index, write, Told::Held(frame + 1));
+                    continue;
+                }
+                sync.publish.push((index, handle, key, serial));
             }
-            if shows_other && let (Some(handle), Some(key)) = (handle, upload_key) {
-                shown(2, || host.texture_slot_flip(list, index, handle, key));
-            }
-            if late && let (Some(handle), Some(key)) = (handle, upload_key) {
-                shown(1, || host.texture_slot_show_after(list, index, handle, key));
+            if (shows_other || late) && let (Some(handle), Some(key)) = (handle, upload_key) {
+                if upload_serial.is_none() && crate::texture::listed_upload_serial(list, resource, first).is_some() {
+                    // Another slot on this list may have asked for the upload.
+                    // Check again once its copy can be matched to this view.
+                    tells.tell(index, write, Told::Held(frame + 1));
+                    continue;
+                }
+                if shows_other {
+                    shown(2, || host.texture_slot_flip(list, index, handle, key, upload_serial));
+                } else {
+                    shown(1, || host.texture_slot_show_after(list, index, handle, key, upload_serial));
+                }
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -3926,6 +4012,16 @@ impl State {
     #[cfg(all(test, feature = "diagnostics"))]
     pub(crate) fn stream_texture_heap_for_test(&self, list: &HostList, heap: &crate::descriptor::Heap) -> bool {
         self.heap_textures(list, heap, heap.host().expect("test view heap"), None)
+    }
+
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn flush_bake_uploads_for_test(&self, gpu: &crate::host::Host, host: &crate::descriptor::host::HostHeap) {
+        let list = gpu.new_list().unwrap();
+        let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+        crate::texture::BAKING.set(true);
+        self.flush_for_bake(&list, host, Some(&mut sync));
+        crate::texture::BAKING.set(false);
+        sync.finish(gpu, &list, host);
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
@@ -4066,8 +4162,7 @@ impl State {
             "fea2b7d3f17b504f" => SceneColourPass::Tiles,
             _ => return None,
         };
-        let frame = crate::queue::presented() + 1;
-        let folder = crate::capture::claim_scene_colour(frame, pass)?;
+        let (folder, frame) = crate::capture::claim_scene_colour(crate::queue::presented() + 1, pass)?;
         let resource = |slot: usize, offset: u64, unordered: bool| {
             let &Root::Table(table) = self.roots_ref(true).get(slot)? else { return None };
             let view = crate::descriptor::view(table + offset * 4)?;
@@ -4097,6 +4192,7 @@ impl State {
                 (56, "material-masks-input", "material-masks-output")
             }
             SceneColourPass::Tiles => (24, "tile-mask-before", "tile-mask-after"),
+            SceneColourPass::Tone => unreachable!("tone mapping is a draw"),
         };
         let output = resource(1, output_offset, true)?;
         list.capture_scene_colour(output, folder, frame, before);
@@ -4158,24 +4254,39 @@ impl State {
 
     #[cfg(feature = "diagnostics")]
     fn capture_gbuffer_draw(&self, list: &HostList, p: &HostPipeline) -> Option<MaterialDrawCapture> {
+        use crate::capture::GBufferWriters;
+
+        let [albedo, _, _, _, _, emissive] = self.targets.as_slice() else { return None };
         let frame = crate::queue::presented() + 1;
-        if self.targets.len() != 6 || !crate::capture::trace_gbuffer_draws(frame) {
-            return None;
-        }
-        // These textured mesh variants contain a sixth colour export in the
-        // recorded lists that fill the phone's emissive material attachment.
-        let stage = p.stages.iter().find(|stage| {
-            matches!(stage.shader.hash.as_str(), "909d7b7af414d9e0" | "68cf7088c42fc83f" | "eb5ae4214480a236")
-        })?;
+        let mode = crate::capture::trace_gbuffer_draws(frame)?;
+        let (stage, albedo, claim) = match mode {
+            GBufferWriters::Materials => (
+                material_draw_stage(p)?,
+                Some(*albedo as This),
+                crate::capture::claim_gbuffer_material_draw(),
+            ),
+            // These mesh variants write the phone's emissive attachment.
+            GBufferWriters::Emissive if p.mesh => (
+                p.stages.iter().find(|stage| {
+                    matches!(stage.shader.hash.as_str(), "909d7b7af414d9e0" | "68cf7088c42fc83f" | "eb5ae4214480a236")
+                        && (!crate::capture::phone_sequence() || stage.shader.hash == "909d7b7af414d9e0")
+                })?,
+                None,
+                crate::capture::claim_gbuffer_writer(),
+            ),
+            GBufferWriters::Emissive => return None,
+        };
         let shader = &stage.shader.hash;
-        if crate::capture::phone_sequence() && shader != "909d7b7af414d9e0" {
-            return None;
-        }
-        let target = self.targets[5] as This;
-        let (folder, index) = crate::capture::claim_gbuffer_writer()?;
-        let name = format!("gbuffer-draw-{index}-{shader}-{list:p}");
-        list.capture_scene_colour(target, folder, frame, &format!("{name}-before"));
-        let mut phone_sample = None;
+        let (folder, index) = claim?;
+        let mut capture = MaterialDrawCapture {
+            albedo,
+            target: *emissive as This,
+            folder,
+            frame,
+            name: format!("gbuffer-draw-{index}-{shader}-{list:p}"),
+            phone_sample: None,
+        };
+        capture.attachments(list, "before");
         if shader == "909d7b7af414d9e0" && crate::capture::trace_phone_video(frame) {
             if let Some(source) = self.phone_video_source(stage) {
                 list.capture_scene_colour(source, folder, frame, &format!("phone-video-material-{index}-{list:p}"));
@@ -4187,21 +4298,21 @@ impl State {
                 }
                 if let Some(view) = crate::descriptor::view(*table + 328 * 4) {
                     let path = folder.join(format!("scene-{frame}-phone-light-words-{index}-{list:p}.bin"));
-                    list.capture_buffer_words(&view, path);
+                    list.capture_buffer(&view, 16, path);
                 }
             }
             static SAMPLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *SAMPLES.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_PHONE_SAMPLES")) {
-                phone_sample = Some(index);
+                capture.phone_sample = Some(index);
             }
         }
-        Some(MaterialDrawCapture { target, folder, frame, name, phone_sample })
+        Some(capture)
     }
 
     #[cfg(feature = "diagnostics")]
     fn finish_gbuffer_draw(&self, list: &HostList, capture: MaterialDrawCapture) {
-        let MaterialDrawCapture { target, folder, frame, name, phone_sample } = capture;
-        list.capture_scene_colour(target, folder, frame, &format!("{name}-after"));
+        capture.attachments(list, "after");
+        let MaterialDrawCapture { folder, frame, phone_sample, .. } = capture;
         if let Some(index) = phone_sample {
             // The diagnostic PS writes these values without replacing its
             // emissive export. Indices refer to the original bound MRTs.
@@ -5076,6 +5187,30 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            let list_views = crate::descriptor::host::list_views();
+            let shareable = table_dedupe() && list_views && !group.has_uav && !crate::texture::BAKING.get();
+            let content = (host.id(), n, key.2);
+            let title_first = || heap.index(table).filter(|first| first + n <= host.count());
+            let shared = if shareable && !self.fresh_tables.contains_key(&key) {
+                self.shared_tables.get(&content).filter(|previous| {
+                    // Do not move a CBV fill across a change in the list. Compare
+                    // the actual records used to bind the original descriptor table.
+                    previous.epoch == list.epoch() && previous.matches(table)
+                })
+            } else {
+                None
+            };
+            let alias_title = shared.and_then(|_| title_first());
+            if let Some(previous) = shared {
+                self.fresh_tables.insert(key, FreshTable { first: previous.first, epoch: 0, ready: Vec::new(), deferred_view: false });
+                if let Some(title) = alias_title {
+                    for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                        host.slot_tabled(title + k);
+                    }
+                }
+                TABLE_DEDUPE[0].fetch_add(1, Ordering::Relaxed);
+                TABLE_DEDUPE[1].fetch_add(u64::from(n), Ordering::Relaxed);
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key)
@@ -5097,10 +5232,31 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let record = |handle: u64| {
+                    shared.and_then(|previous| {
+                        let offset = handle - table;
+                        offset.is_multiple_of(32).then(|| previous.words[(offset / 32) as usize])
+                    })
+                };
+                let view = |handle| match record(handle) {
+                    Some(words) => crate::descriptor::view_record(words),
+                    None => crate::descriptor::view(handle),
+                };
+                let mirror_alias = |handle, view: &View| {
+                    if let Some((title, words)) = alias_title.zip(record(handle))
+                        && crate::descriptor::host::is_texture_view(view)
+                        && crate::descriptor::record_at(handle) == Some(words)
+                    {
+                        let index = title + ((handle - table) / 32) as u32;
+                        host.texture_slot_tabled(index, true);
+                        host.mirror_after(list, index, handle);
+                    }
+                };
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
+                    if let Some(view) = view(handle) {
                         readable(list, u.kind, &view);
+                        mirror_alias(handle, &view);
                     }
                 }
                 for k in selected {
@@ -5108,10 +5264,11 @@ impl State {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
+                    if let Some(view) = view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
                         readable(list, kind, &view);
+                        mirror_alias(handle, &view);
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -5143,7 +5300,7 @@ impl State {
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let title_first = title_first();
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -5152,7 +5309,6 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
-            let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -5161,14 +5317,22 @@ impl State {
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             let mut deferred_view = false;
+            let mut snapshot = shareable.then(|| Vec::with_capacity(n as usize));
             for k in 0..n {
                 let index = first + k;
+                let handle = table + u64::from(k) * 32;
+                let words = list_views.then(|| crate::descriptor::record_at(handle)).flatten();
+                if let Some(snapshot) = &mut snapshot {
+                    snapshot.push(words.unwrap_or_default());
+                }
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                if let Some(words) = words
+                    && let Some(mut listed) = host.make_listed(list, recording, words, index)
                 {
+                    if listed.kind == Some(ResourceType::Uav) {
+                        snapshot = None;
+                    }
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -5186,8 +5350,12 @@ impl State {
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                listed.ready = (list.epoch(), tested.0, depth);
+                            if kind == ResourceType::Srv {
+                                if crate::residency::take_staging_deferred() {
+                                    snapshot = None;
+                                } else {
+                                    listed.ready = (list.epoch(), tested.0, depth);
+                                }
                             }
                         }
                     }
@@ -5204,7 +5372,7 @@ impl State {
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            host.mirror_after(list, title + k, handle);
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
@@ -5213,9 +5381,15 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                let view = if snapshot.is_some() {
+                    words.and_then(crate::descriptor::view_record)
+                } else {
+                    crate::descriptor::view(handle)
+                };
+                match view {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                            snapshot = None;
                             host.make_null(index);
                             continue;
                         };
@@ -5224,7 +5398,8 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        deferred_view |= host.make_at(index, &view);
+                        snapshot = None;
+                        deferred_view |= host.make_at(list, index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -5241,11 +5416,14 @@ impl State {
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                host.mirror_after(list, title + k, handle);
                             }
                         }
                     }
                     None => {
+                        if words.is_some() {
+                            snapshot = None;
+                        }
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
@@ -5254,6 +5432,9 @@ impl State {
                 }
             }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), deferred_view });
+            if let Some(words) = snapshot {
+                self.shared_tables.insert(content, SharedTable { first, epoch: list.epoch(), words: words.into_boxed_slice() });
+            }
             made.push((slot, first * 32));
         }
         made
@@ -5361,11 +5542,24 @@ impl State {
             let video_probe = self.capture_phone_video(list);
             #[cfg(feature = "diagnostics")]
             let exposure_probe = self.capture_exposure_draw(list);
+            #[cfg(feature = "diagnostics")]
+            let material = crate::pipeline::host_pipeline(self.pipeline as This)
+                .and_then(|p| self.capture_gbuffer_draw(list, p));
+            #[cfg(feature = "diagnostics")]
+            let tone_probe = self.capture_tone_draw(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            if let Some((target, folder, frame)) = tone_probe {
+                list.capture_scene_colour(target, folder, frame, "tone-output");
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(capture) = material {
+                self.finish_gbuffer_draw(list, capture);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((target, folder, frame, label)) = video_probe {
                 list.capture_scene_colour(target, folder, frame, &label);
@@ -5385,6 +5579,67 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Bracket the grading draw using the scene colour at its bound SRV.
+    #[cfg(feature = "diagnostics")]
+    fn capture_tone_draw(
+        &self, list: &HostList,
+    ) -> Option<(This, &'static std::path::Path, u64)> {
+        let frame = crate::queue::presented() + 1;
+        if !crate::capture::trace_tone_colour(frame) {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else { return None };
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let pixel = pipeline.stages.iter().find(|stage| {
+            matches!(stage.shader.hash.as_str(), "6318f669e4f17d65" | "7c649c422f6208e4")
+        })?;
+        let &Root::Table(table) = self.roots_ref(false).get(1)? else { return None };
+        let view = crate::descriptor::view(table + 304 * 4)?;
+        let View::Shader(input, _) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else {
+            return None;
+        };
+        let (folder, frame) = crate::capture::claim_scene_colour(frame, crate::capture::SceneColourPass::Tone)?;
+        tracing::info!(frame, shader = %pixel.shader.hash, tables = ?self.tone_table_bases, "tone draw sampled");
+        list.capture_scene_colour(input as This, folder, frame, "tone-input");
+        for offset in [32, 80, 144, 192, 224, 232, 248, 256, 288, 296] {
+            if let Some(view) = crate::descriptor::view(table + offset * 4)
+                && let View::Shader(source, _) = crate::descriptor::host::placed_texture(&view).unwrap_or(view)
+            {
+                list.capture_scene_colour(source as This, folder, frame, &format!("tone-srv-{offset}"));
+            }
+        }
+        if let Some(Root::Table(base)) = self.roots_ref(false).first()
+            && let Some(view) = crate::descriptor::view(*base + 168 * 4)
+            && let View::Shader(source, _) = crate::descriptor::host::placed_texture(&view).unwrap_or(view)
+        {
+            list.capture_scene_colour(source as This, folder, frame, "tone-srv-0-168");
+        }
+        for (slot, offset, bytes) in [(0, 32, 4), (0, 48, 1524), (1, 0, 16), (1, 8, 32)] {
+            if let Some(Root::Table(base)) = self.roots_ref(false).get(slot)
+                && let Some(view) = crate::descriptor::view(*base + offset * 4)
+            {
+                let path = folder.join(format!("scene-{frame}-tone-buffer-{slot}-{offset}.bin"));
+                list.capture_buffer(&view, bytes, path);
+            }
+        }
+        if let Some(heap) = self.heap_of(table) {
+            let heap = std::ptr::from_ref(heap) as usize;
+            let [vertex, _, pixel] = self.tone_table_bases;
+            for (base, offset, field) in [
+                (vertex, 328, "cbv-328"),
+                (pixel, 320, "ps-cbv-320"),
+                (pixel, 328, "ps-cbv-328"),
+                (pixel, 336, "cbv-336"),
+            ] {
+                let path = folder.join(format!("scene-{frame}-tone-{field}.bin"));
+                if base.and_then(|base| list.capture_constant((heap, base / 32 + offset / 8), path)).is_none() {
+                    tracing::info!(frame, field, "tone constant has no scratch binding to sample");
+                }
+            }
+        }
+        Some((target as This, folder, frame))
     }
 
     /// With frame generation (`crate::streamline`), before a draw into one
@@ -5555,11 +5810,24 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            let material = crate::pipeline::host_pipeline(self.pipeline as This)
+                .and_then(|p| self.capture_gbuffer_draw(list, p));
+            #[cfg(feature = "diagnostics")]
+            let tone_probe = self.capture_tone_draw(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            if let Some((target, folder, frame)) = tone_probe {
+                list.capture_scene_colour(target, folder, frame, "tone-output");
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(capture) = material {
+                self.finish_gbuffer_draw(list, capture);
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5830,13 +6098,22 @@ impl State {
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
         use crate::indirect::merge;
+        let alone = crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2;
+        #[cfg(feature = "diagnostics")]
+        let alone = alone || matches!(kind, DRAW | INDEXED | MESH)
+            && self.targets.len() == 6
+            && matches!(
+                crate::capture::trace_gbuffer_draws(crate::queue::presented() + 1),
+                Some(crate::capture::GBufferWriters::Materials)
+            )
+            && material_draw_stage(p).is_some();
         let call = merge::Call {
             calls: list.title_calls(),
             rebinds: self.rebinds(),
             kind,
             pipeline: p.pso.as_raw() as usize,
             single: max == 1 && count.is_none(),
-            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
+            alone,
             clamped,
             epoch: list.epoch(),
             buffer: bounded.as_raw() as usize,
@@ -5906,7 +6183,8 @@ impl State {
                 let tile_draw = (kind == DRAW && max == 1)
                     .then(|| self.capture_tile_draw(list, p, arguments)).flatten();
                 #[cfg(feature = "diagnostics")]
-                let material = (kind == MESH).then(|| self.capture_gbuffer_draw(list, p)).flatten();
+                let material = matches!(kind, DRAW | INDEXED | MESH)
+                    .then(|| self.capture_gbuffer_draw(list, p)).flatten();
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -6153,6 +6431,35 @@ struct FreshTable {
     ready: Vec<((usize, usize, bool, usize), bool)>,
 }
 
+struct SharedTable {
+    first: u32,
+    epoch: u64,
+    words: Box<[[u32; 3]]>,
+}
+
+impl SharedTable {
+    fn matches(&self, table: u64) -> bool {
+        self.words.iter().enumerate().all(|(k, &words)| {
+            crate::descriptor::record_at(table + k as u64 * 32).unwrap_or_default() == words
+        })
+    }
+}
+
+/// Reuse identical read-only tables within one command list when enabled.
+fn table_dedupe() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_TABLE_DEDUPE"))
+}
+
+static TABLE_DEDUPE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn table_dedupe_line(frames: f64) {
+    if table_dedupe() {
+        let [tables, slots] = TABLE_DEDUPE.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(tables, slots, "identical descriptor tables reused per frame");
+    }
+}
+
 /// Whether a table a list reads again, with nothing changed in the list
 /// since, is left as it is (`VICTORY_READY_ONCE=0`: every entry is gone
 /// through again at every draw).
@@ -6219,7 +6526,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
-                crate::texture::upload_from(list, *resource as This, first);
+                crate::texture::upload_to(list, *resource as This, t, first);
             }
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
@@ -6260,6 +6567,15 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         _ => {}
     }
+}
+
+#[cfg(feature = "diagnostics")]
+fn material_draw_stage(p: &HostPipeline) -> Option<&crate::pipeline::host::Stage> {
+    let prefixes = list_slots();
+    p.stages.iter().find(|stage| {
+        stage.shader.stage == "pixel"
+            && prefixes.iter().any(|prefix| stage.shader.hash.starts_with(prefix))
+    })
 }
 
 /// The pixel shaders whose draws get their slots listed

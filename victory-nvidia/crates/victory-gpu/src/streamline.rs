@@ -960,7 +960,10 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         textures[i] = Some((texture, legal));
     }
     #[cfg(feature = "diagnostics")]
-    let colour_probe = crate::capture::claim_dlss_colour();
+    let (frame, colour_probe) = {
+        let frame = crate::queue::presented() + 1;
+        (frame, crate::capture::claim_dlss_colour())
+    };
     #[cfg(feature = "diagnostics")]
     if let Some(folder) = colour_probe
         && let Some((texture, state)) = &textures[COLOUR]
@@ -976,7 +979,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         && let Some((texture, state)) = &textures[OUTPUT]
     {
         host.capture_dlss_colour(texture, *state, folder, id, "output");
-        tracing::info!(id, next_present = crate::queue::presented() + 1, pre_exposure = up.pre_exposure, "sampled DLSS colour before and after evaluation");
+        tracing::info!(id, next_present = frame, pre_exposure = up.pre_exposure, "sampled DLSS colour before and after evaluation");
     }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);

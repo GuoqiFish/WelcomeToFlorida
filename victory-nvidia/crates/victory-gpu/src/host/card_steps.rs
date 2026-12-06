@@ -462,6 +462,25 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     (does, steps)
 }
 
+/// In-place copies remain in their lists when other steps move to the GPU.
+/// They can still need an earlier flight's data in title memory before the
+/// CPU prepares their upload, or before another CPU step reads their result.
+fn placed_copy_needs_landing(written: &[(usize, usize)], runs: &[&HostList]) -> bool {
+    let mut destinations = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Placed(copy) = step {
+                match copy.waits(written) {
+                    place::Waits::Yes => return true,
+                    place::Waits::ForReaders => destinations.push((copy.dst, copy.dst + copy.len)),
+                    place::Waits::No => {}
+                }
+            }
+        }
+    }
+    !destinations.is_empty() && place::read_by(runs, destinations)
+}
+
 /// With flights in the air: before which of `runs` the submission is cut so
 /// that what reads or writes the bytes of a copy at its place in an earlier
 /// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of
@@ -693,6 +712,9 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
+        if placed_copy_needs_landing(written, runs) {
+            return Err("an in-place copy still needs bytes from an earlier flight on the CPU");
+        }
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
@@ -848,6 +870,20 @@ impl Host {
                 }
             }
         });
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::tone_colour_on() {
+            for run in runs {
+                for back in &mut run.deferred().constant_backs {
+                    if let Some(op) = ops.iter().rev().find(|op| {
+                        matches!(op.to, To::Slot(heap, index) if (heap, index) == back.slot)
+                    }) {
+                        back.source = own.between.clone();
+                        back.offset = op.at;
+                        tracing::info!(slot = ?back.slot, bytes = op.len, "tone constant sourced from the GPU fill");
+                    }
+                }
+            }
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -939,6 +975,32 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placed_copy_still_waits_when_other_steps_can_move_to_the_gpu() {
+        let host = host().expect("D3D12 test device");
+        let list = host.new_list().expect("host command list");
+        let mut title = vec![0u8; 3 * (1 << 16)];
+        let base = title.as_mut_ptr() as usize;
+        let src = base + 0x200;
+        let dst = base + 0x10200;
+        let other = base + 0x20200;
+        let len = 256;
+        crate::shadow::register(dst, dst as u64, len as u64);
+        assert!(crate::shadow::find(dst as u64, len as u64).is_some());
+        assert!(list.place_copy(dst, src, len));
+
+        let source_write = [(src + 8, src + 24)];
+        let destination_write = [(dst + 8, dst + 24)];
+        assert!(placed_copy_needs_landing(&source_write, &[&list]));
+        assert!(!placed_copy_needs_landing(&destination_write, &[&list]));
+        assert!(!placed_copy_needs_landing(&[(other, other + len)], &[&list]));
+        list.defer_copy(other as *mut u8, dst as *const u8, len);
+        assert!(placed_copy_needs_landing(&destination_write, &[&list]));
+
+        drop(list);
+        crate::shadow::unregister(dst, dst as u64);
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }

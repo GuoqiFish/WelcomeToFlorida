@@ -1563,7 +1563,11 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    view_record(unsafe { (handle as *const [u32; 3]).read_unaligned() })
+}
+
+/// Resolves the captured record without reading its slot again.
+pub(crate) fn view_record([tag, i, generation]: [u32; 3]) -> Option<View> {
     if tag != VIEW_TAG {
         return None;
     }

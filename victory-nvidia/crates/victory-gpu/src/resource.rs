@@ -1255,6 +1255,11 @@ pub(crate) struct HostTexture {
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
+    /// This allocation replaced another one. Retained after the one-time
+    /// descriptor remake clears `grown`, including when staging is recreated.
+    pub(crate) replaces_copy: bool,
+    /// The last usable coarse copy while the replacement receives its mips.
+    previous: Option<std::sync::Weak<HostTexture>>,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Whether a preceding GPU list writes this host copy. Aliased title
@@ -1274,12 +1279,17 @@ pub(crate) struct HostTexture {
 #[derive(Clone, Copy)]
 pub(crate) struct HeldUpload {
     pub(crate) first: u32,
-    pub(crate) hash: crate::texture::Digest,
+    pub(crate) hash: Option<crate::texture::Digest>,
     pub(crate) submission: u64,
 }
 
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<HeldUpload>>;
+#[derive(Default)]
+pub(crate) struct Holds {
+    pub(crate) upload: std::sync::Mutex<Option<HeldUpload>>,
+    /// Complete contents must survive a partial remap, even with new staging.
+    pub(crate) complete_mips: std::sync::atomic::AtomicBool,
+}
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1320,6 +1330,8 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// Passed to the next allocation under `made`'s lock.
+    previous: std::sync::Mutex<Option<std::sync::Weak<HostTexture>>>,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1466,6 +1478,12 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        let previous = if old.0.upload_finished(old.0.base) {
+            Some(std::sync::Arc::downgrade(&old.0))
+        } else {
+            old.0.previous.clone()
+        };
+        *r.host.previous.lock().unwrap_or_else(|e| e.into_inner()) = previous;
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1819,7 +1837,7 @@ pub(crate) fn allocation_deferred(this: This) -> bool {
 enum TextureAllocation {
     Lookup,
     Usual,
-    InUseBlock,
+    InUseBlock(u32),
 }
 
 /// The host side of title texture `this`, with the caller's allocation policy.
@@ -1830,7 +1848,7 @@ fn hosted(this: This, allocation: TextureAllocation) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let in_use_only = allocation == TextureAllocation::InUseBlock;
+    let in_use_only = matches!(allocation, TextureAllocation::InUseBlock(_));
     if in_use_only && (!r.host.placed.load(Relaxed) || !fills(&r.desc) || is_aliased(this)) {
         return None;
     }
@@ -1898,15 +1916,22 @@ fn hosted(this: This, allocation: TextureAllocation) -> Option<Made> {
         }
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
-        let mut base = 0;
-        if !in_use_only && shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
-            let wanted = r.host.wanted.load(Relaxed);
-            let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
+        let base = match allocation {
+            TextureAllocation::InUseBlock(first) => {
+                let base = base_level(&r.desc, first);
+                if first != 0 && base == 0 {
+                    return None;
+                }
+                base
             }
-        }
+            _ if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) => {
+                let wanted = r.host.wanted.load(Relaxed);
+                let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
+                let first = wanted.min(viewed);
+                if first == u32::MAX { 0 } else { base_level(&r.desc, first) }
+            }
+            _ => 0,
+        };
         let texture = match texture {
             Some(texture) => Ok(texture),
             None => host_texture_as(&r.desc.from_level(base), r.host.state, clear, false, in_use_only),
@@ -1948,7 +1973,11 @@ fn hosted(this: This, allocation: TextureAllocation) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
-        host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+        host.replaces_copy = r.host.grown.swap(false, Relaxed);
+        host.grown.store(host.replaces_copy, Relaxed);
+        if host.replaces_copy {
+            host.previous = r.host.previous.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
@@ -2734,6 +2763,22 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    pub(crate) fn upload_finished(&self, first: u32) -> bool {
+        let finished = crate::host::submissions().1;
+        self.holds.upload.lock().unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|upload| upload.first <= first && upload.submission <= finished)
+    }
+
+    /// While a finer copy is still empty, keep the previous copy usable by
+    /// descriptor tables. Existing slots already retain the native object.
+    pub(crate) fn previous_mip(&self) -> Option<std::sync::Arc<HostTexture>> {
+        let previous = self.previous.as_ref()?;
+        if self.upload_finished(self.base) {
+            return None;
+        }
+        previous.upgrade().filter(|copy| !copy.bake_invalid())
+    }
+
     pub(crate) fn bake_invalid(&self) -> bool {
         self.bake_ticket.get().is_some_and(|ticket| !ticket.valid())
     }
@@ -2758,6 +2803,8 @@ impl HostTexture {
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
+            replaces_copy: false,
+            previous: None,
             holds: Default::default(),
             gpu_written: Default::default(),
             bake_ticket: Default::default(),
@@ -2785,6 +2832,8 @@ impl HostTexture {
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
+            replaces_copy: false,
+            previous: None,
             holds: Default::default(),
             gpu_written: Default::default(),
             bake_ticket: Default::default(),
@@ -2869,6 +2918,23 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, TextureAllocation::Lookup).map(|made| made.0)
+}
+
+/// A mip upgrade can leave the previous copy usable even if its replacement
+/// could not be allocated. Read the handoff under the allocation lock.
+#[cfg(windows)]
+pub(crate) fn mip_after_failed_allocation(this: This) -> Option<(std::sync::Arc<HostTexture>, bool)> {
+    let r = resource(this);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((copy, _)) = made.as_ref() {
+        // Another recorder may have allocated the replacement in the meantime.
+        return Some(copy.previous_mip().map_or_else(|| (copy.clone(), false), |previous| (previous, true)));
+    }
+    if !allocation_deferred(this) {
+        return None;
+    }
+    let previous = r.host.previous.lock().unwrap_or_else(|e| e.into_inner());
+    previous.as_ref()?.upgrade().filter(|copy| !copy.bake_invalid()).map(|copy| (copy, true))
 }
 
 #[cfg(all(windows, test, feature = "diagnostics"))]
@@ -3045,14 +3111,6 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
     hosted(this, TextureAllocation::Lookup).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
 }
 
-/// The first level a view of title texture `this` may show, if its host
-/// copy is made level by level and some level is held and has memory
-/// (`crate::tiles::Tiled::first_shown`).
-#[cfg(windows)]
-pub(crate) fn first_shown(this: This) -> Option<u32> {
-    host_tiled(this)?.tiled()?.first_shown()
-}
-
 /// A host copy made without memory of its own (`crate::tiles`), as a
 /// submission-time step of a list holds it.
 #[cfg(windows)]
@@ -3085,7 +3143,7 @@ impl OnDemand {
         };
         let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
         if changed {
-            crate::descriptor::host::levels_changed(memory);
+            crate::descriptor::host::levels_changed(memory, self.0.serial);
         }
         if waiting {
             crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3098,7 +3156,7 @@ impl OnDemand {
         if let Some(tiled) = &self.0.tiled
             && tiled.card_wrote(&self.0.texture, levels)
         {
-            crate::descriptor::host::levels_changed(memory);
+            crate::descriptor::host::levels_changed(memory, self.0.serial);
         }
     }
 }
@@ -3185,6 +3243,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            previous: Default::default(),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3541,16 +3600,11 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
-/// The resource [`texture_at`] made for a texture placed at `address` with
-/// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Look up a placed texture without creating it or changing its requested mip.
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
+    let found = map.get(&(address, placed_texture_key(desc)))?;
     Some(*found as This)
 }
 
@@ -3558,8 +3612,8 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    let upload = *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner());
-    upload.map(|upload| (upload.first, upload.hash))
+    let upload = (*made_copy(resource)?.holds.upload.lock().unwrap_or_else(|e| e.into_inner()))?;
+    Some((upload.first, upload.hash?))
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -3634,26 +3688,26 @@ fn placed_texture_key(desc: &[u32; 14]) -> [u32; 14] {
     key
 }
 
-/// Pins an exact placed texture whose host allocation includes every mip.
-/// The full-card texture pass can prepare another view of this allocation.
+/// Pins the exact placed texture if the requested view fits its current host allocation.
+/// Use the same base-level rule as `want_level` so the view can be made without growing the copy.
 #[cfg(windows)]
-pub(crate) fn resident_placed_copy(address: u64, desc: &[u32; 14]) -> Option<std::sync::Arc<HostTexture>> {
-    let resource = *PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
-        .get(&(address, placed_texture_key(desc)))? as This;
-    made_copy(resource).filter(|copy| {
-        copy.filled && copy.base == 0 && copy.tiled.is_none() && copy.bake_ticket.get().is_none()
+pub(crate) fn resident_placed_copy(address: u64, desc: &[u32; 14], first: u32) -> Option<std::sync::Arc<HostTexture>> {
+    let texture = texture_at_made(address, desc)?;
+    made_copy(texture).filter(|copy| {
+        copy.filled && copy.tiled.is_none() && copy.bake_ticket.get().is_none()
+            && (copy.base == 0 || copy.base <= base_level(&resource(texture).desc, first))
     })
 }
 
-/// Make a complete copy for a mapped placed texture using a range in a block
-/// already in use. A miss leaves the resource eligible for an ordinary retry.
+/// Allocate the requested levels of a mapped placed texture in a block already
+/// in use. A miss leaves the resource eligible for an ordinary retry.
 #[cfg(windows)]
-pub(crate) fn pooled_placed_copy(address: u64, desc: &[u32; 14]) -> Option<std::sync::Arc<HostTexture>> {
-    if !crate::pool::on() || crate::tiles::wanted() {
+pub(crate) fn pooled_placed_copy(address: u64, desc: &[u32; 14], first: u32) -> Option<std::sync::Arc<HostTexture>> {
+    if !crate::pool::on() || crate::tiles::wanted() || (first != 0 && !held_only()) {
         return None;
     }
     let texture = texture_at(address, desc)?;
-    hosted(texture, TextureAllocation::InUseBlock).map(|(copy, _)| copy)
+    hosted(texture, TextureAllocation::InUseBlock(first)).map(|(copy, _)| copy)
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -3846,6 +3900,23 @@ pub(crate) fn test_buffer(width: u64) -> This {
 }
 
 #[cfg(all(windows, test))]
+pub(crate) fn test_title_texture() -> This {
+    test_committed_resource(&ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: 4,
+        height: 4,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags: 0,
+    })
+}
+
+#[cfg(all(windows, test))]
 pub(crate) fn test_unordered_texture(width: u64, height: u32, mip_levels: u16) -> This {
     test_committed_resource(&ResourceDesc {
         dimension: 3,
@@ -3859,6 +3930,23 @@ pub(crate) fn test_unordered_texture(width: u64, height: u32, mip_levels: u16) -
         sample_quality: 0,
         layout: 0,
         flags: 0x4,
+    })
+}
+
+#[cfg(all(windows, test, feature = "diagnostics"))]
+pub(crate) fn test_gbuffer_target(typeless: bool) -> This {
+    test_committed_resource(&ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: 1280,
+        height: 720,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: if typeless { 27 } else { 28 },
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0x1,
     })
 }
 
@@ -5411,11 +5499,11 @@ float4 lit() : SV_Target { return 1.0; }
         let seed = texture_at(seed, &desc).unwrap();
         let seed = host_copy(seed).unwrap();
 
-        let pooled = pooled_placed_copy(second, &desc).expect("aligned space in the occupied block");
+        let pooled = pooled_placed_copy(second, &desc, 0).expect("aligned space in the occupied block");
         assert_eq!(pooled.base, 0);
         assert!(pooled.tiled.is_none());
         assert_ne!(pooled.serial, seed.serial);
-        assert!(pooled_placed_copy(second, &desc).is_none());
+        assert!(pooled_placed_copy(second, &desc, 0).is_none());
         let texture = texture_at(second, &desc).unwrap();
         assert!(std::sync::Arc::ptr_eq(&pooled, &host_copy(texture).unwrap()));
         check_buffer_to_texture_copy(texture, 98, 256, None, false);
@@ -5423,7 +5511,7 @@ float4 lit() : SV_Target { return 1.0; }
 
     #[cfg(windows)]
     #[test]
-    fn a_resident_placed_view_reuses_only_the_complete_matching_copy() {
+    fn a_resident_placed_view_reuses_a_matching_copy_that_covers_its_mips() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         if crate::host::host().is_none() || !held_only() {
             return;
@@ -5434,26 +5522,27 @@ float4 lit() : SV_Target { return 1.0; }
         let at = unsafe { VirtualAlloc(std::ptr::null(), bytes as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         assert!(!at.is_null());
         let at = at as u64;
-        assert!(resident_placed_copy(at, &desc).is_none());
+        assert!(resident_placed_copy(at, &desc, 0).is_none());
         let texture = texture_at(at, &desc).unwrap();
-        assert!(resident_placed_copy(at, &desc).is_none());
+        assert!(resident_placed_copy(at, &desc, 0).is_none());
 
         want_level(texture, 2);
         let partial = host_copy(texture).unwrap();
         assert_eq!(partial.base, 2);
-        assert!(resident_placed_copy(at, &desc).is_none());
+        assert!(resident_placed_copy(at, &desc, 1).is_none());
+        assert!(std::sync::Arc::ptr_eq(&partial, &resident_placed_copy(at, &desc, 2).unwrap()));
         assert!(std::sync::Arc::ptr_eq(&partial, &host_copy(texture).unwrap()));
 
         want_level(texture, 0);
         let complete = host_copy(texture).unwrap();
-        let reused = resident_placed_copy(at, &desc).unwrap();
+        let reused = resident_placed_copy(at, &desc, 0).unwrap();
         assert_eq!(reused.base, 0);
         assert!(std::sync::Arc::ptr_eq(&complete, &reused));
 
         let mut other = desc;
         other[8] = 77;
-        assert!(resident_placed_copy(at, &other).is_none());
-        assert!(resident_placed_copy(at + bytes, &desc).is_none());
+        assert!(resident_placed_copy(at, &other, 0).is_none());
+        assert!(resident_placed_copy(at + bytes, &desc, 0).is_none());
     }
 
     #[cfg(windows)]
@@ -5504,7 +5593,7 @@ float4 lit() : SV_Target { return 1.0; }
         unsafe { std::ptr::write_bytes(at, 0, len) };
         let reader = host.new_list().unwrap();
         crate::texture::upload_from(&reader, view, 0);
-        assert!(reader.used(view as usize));
+        assert!(crate::texture::listed_upload_serial(&reader, view, 0).is_some());
 
         let subresource = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: all locations borrow resources kept alive through execution.

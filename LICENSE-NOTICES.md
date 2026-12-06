@@ -37,6 +37,10 @@ WelcomeToFlorida 自有的兼容性探针、构建和测试脚本、项目文档
   后台纹理上传失败时的回退参考同一提交，适用 GPL-3.0-or-later。
   保留部分映射目标中已提交页面的写回参考 readmet3xt-lab/foxhound 的 de5ac0d1，适用 GPL-3.0-or-later。
   小型 UAV 纹理随描述符分配的行为参考 seabed-dev 对 VIctory-NVIDIA 的 cfa18bfb，适用 GPL-3.0-or-later。
+  缓冲区区间索引参考 TrustNo1/Darner 的 1f84fae5，适用 GPL-3.0-or-later。
+  原位复制的提交顺序修正参考 TrustNo1/Darner 的 8b04e88e，适用 GPL-3.0-or-later。
+  并行录制时索引纹理上传与材质缓冲刷新的提交顺序参考 TrustNo1/Darner 的 623f1763，适用 GPL-3.0-or-later。
+  同一命令列表内相同描述符表的复用参考 readmet3xt-lab/foxhound 的 8ac66342，适用 GPL-3.0-or-later。
 - NVIDIA Streamline 和 DLSS 运行时由使用者从 NVIDIA 获取，适用随附的 NVIDIA 许可条款。
   启动时从用户指定的本地目录加载。
 - 根目录 Play-3D.cmd 改编自 cool_fox/Play-VIctory.cmd，适用 GPL-3.0-or-later，

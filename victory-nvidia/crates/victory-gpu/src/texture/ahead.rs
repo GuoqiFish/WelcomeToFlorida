@@ -60,6 +60,11 @@ enum Completion {
 }
 
 impl Job {
+    /// Identifies the host resource this job fills, even after a mip upgrade.
+    pub(crate) fn copy_serial(&self) -> u64 {
+        self.copy.serial
+    }
+
     /// Calls `f` with the outcome of the copy, immediately if it has finished.
     pub(crate) fn then(&self, f: impl FnOnce(bool) + Send + 'static) {
         let mut completion = self.completion.lock().unwrap_or_else(|e| e.into_inner());
@@ -116,7 +121,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
-        || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || copy.holds.upload.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
         || crate::resource::is_aliased(resource)
@@ -262,18 +267,24 @@ impl Worker {
                     jobs.push(job);
                 }
             }
+            let mut ready = 0;
+            for index in 0..jobs.len() {
+                let staging = &jobs[index].staging;
+                staging.refresh();
+                if staging.filled() {
+                    jobs.swap(index, ready);
+                    ready += 1;
+                }
+            }
             value += 1;
-            let uploaded = self.copy(&jobs, value).map_err(|error| {
+            let uploaded = ready != 0 && self.copy(&jobs[..ready], value).map_err(|error| {
                 tracing::warn!(%error, textures = jobs.len(), "could not record uploads ahead; retrying on the graphics queue");
             }).is_ok();
-            finish(jobs, uploaded);
+            finish(jobs, if uploaded { ready } else { 0 });
         }
     }
 
     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
@@ -330,13 +341,13 @@ impl Job {
     }
 }
 
-/// Settle a batch after it completed on the GPU or failed before submission.
-fn finish(jobs: Vec<Arc<Job>>, uploaded: bool) {
-    for job in &jobs {
-        if uploaded {
+/// The first `uploaded` jobs finished on the GPU. The rest need to retry.
+fn finish(jobs: Vec<Arc<Job>>, uploaded: usize) {
+    for (index, job) in jobs.iter().enumerate() {
+        if index < uploaded {
             job.staging.uploaded.store(true, Relaxed);
             job.staging.dirty.store(false, Relaxed);
-            job.staging.note_held();
+            job.staging.note_held(0);
             job.copy.ahead.store(DONE, Relaxed);
         } else {
             job.staging.dirty.store(true, Relaxed);
@@ -344,7 +355,7 @@ fn finish(jobs: Vec<Arc<Job>>, uploaded: bool) {
         }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
-    for job in jobs.iter().filter(|_| uploaded) {
+    for job in &jobs[..uploaded] {
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
@@ -361,7 +372,8 @@ fn finish(jobs: Vec<Arc<Job>>, uploaded: bool) {
             );
         }
     }
-    for job in &jobs {
+    for (index, job) in jobs.iter().enumerate() {
+        let uploaded = index < uploaded;
         let completion = std::mem::replace(
             &mut *job.completion.lock().unwrap_or_else(|e| e.into_inner()),
             Completion::Finished(uploaded),
@@ -508,6 +520,10 @@ mod tests {
     #[test]
     fn unsubmitted_upload_is_retried_by_a_graphics_list() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // The copy queue only claims textures that were just made in a pool block.
+        if !crate::pool::on() {
+            return;
+        }
         let Some(host) = crate::host::host() else { return };
         let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
@@ -522,7 +538,7 @@ mod tests {
         let (before, outcomes) = std::sync::mpsc::channel();
         job.then(move |uploaded| before.send(uploaded).unwrap());
 
-        finish(vec![job.clone()], false);
+        finish(vec![job.clone()], 0);
         let (after, late_outcomes) = std::sync::mpsc::channel();
         job.then(move |uploaded| after.send(uploaded).unwrap());
         assert_eq!(outcomes.try_recv(), Ok(false));

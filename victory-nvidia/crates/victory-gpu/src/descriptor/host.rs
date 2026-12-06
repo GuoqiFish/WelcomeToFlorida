@@ -344,25 +344,29 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
         .min()
 }
 
-/// Levels on demand (`crate::tiles`): where the placed textures start
-/// whose first level with memory changed since a texture pass last took
-/// them ([`HostHeap::texture_views_remade`]).
-static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// The placed texture and host copy whose visible mip range changed.
+#[derive(Clone, Copy)]
+struct TextureViewRefresh {
+    start: u64,
+    serial: u64,
+}
+
+static RESHOWN: Mutex<Vec<TextureViewRefresh>> = Mutex::new(Vec::new());
 
 /// The first level with memory of the placed texture at `start` changed:
 /// its slots are made again at the next texture pass.
-pub(crate) fn levels_changed(start: u64) {
-    RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
+pub(crate) fn levels_changed(start: u64, serial: u64) {
+    RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(TextureViewRefresh { start, serial });
 }
 
 /// [`levels_changed`] once the submissions begun so far (that of the list
 /// whose step calls this among them) have run.
-pub(crate) fn levels_changed_after(start: u64) {
+pub(crate) fn levels_changed_after(start: u64, serial: u64) {
     let after = crate::host::submissions().0;
-    RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
+    RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push((after, TextureViewRefresh { start, serial }));
 }
 
-static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static RESHOWN_AFTER: Mutex<Vec<(u64, TextureViewRefresh)>> = Mutex::new(Vec::new());
 
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
@@ -370,16 +374,18 @@ static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 struct Flip {
     /// The submission to wait for.
     after: u64,
-    /// The heap (its address), the slot, where its record is and which
+    /// The heap's identity, the slot, where its record is and which
     /// record it was.
-    heap: usize,
+    heap: u64,
     index: u32,
     handle: u64,
     key: u64,
     /// The frame it was asked in, of a slot that shows nothing of the
     /// texture until then ([`HostHeap::texture_slot_show_after`]).
     late: Option<u64>,
-    /// An upload ahead failed before submission. Requeue the slot.
+    /// The host allocation whose matching upload the fence completes.
+    upload_serial: Option<u64>,
+    /// The upload failed or its list was dropped before submission.
     retry: bool,
 }
 
@@ -420,7 +426,7 @@ pub(crate) fn show_new_later() -> bool {
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record. (A slot
 /// held back is held once, not again at each draw that reads it.)
-static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
+static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, u32, u64)>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Slots held back by [`show_new_later`] since the start.
@@ -603,6 +609,10 @@ impl PendingListFlip {
     pub(crate) fn key(&self) -> u64 {
         self.flip.key
     }
+
+    pub(crate) fn upload_serial(&self) -> Option<u64> {
+        self.flip.upload_serial
+    }
 }
 
 static NEXT_PENDING_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -618,10 +628,6 @@ fn take_pending_list_flip(id: u64) -> Option<Flip> {
     let entry = pending.swap_remove(pos);
     PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
     Some(entry.flip)
-}
-
-fn remove_pending_list_flip(id: u64) {
-    let _ = take_pending_list_flip(id);
 }
 
 /// Makes the slots whose new texture's upload has run
@@ -2752,14 +2758,6 @@ impl HostHeap {
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
     }
 
-    /// Levels on demand (`crate::tiles`): makes again the host slots of the
-    /// placed textures whose first level with memory changed since the
-    /// last call ([`levels_changed`]), each from the view it was made
-    /// from, so that it shows the texture from that level ([`make`]). Only
-    /// slots that are made; a slot draws read through a table is made by
-    /// its draw. Returns how many it made.
-    /// shortcut: the starts are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
     /// Levels on demand (`crate::tiles`): the card has room, so the slots
     /// of up to [`Self::WAITING_A_PASS`] placed textures whose upload left
     /// a held level without tiles at least a second ago
@@ -2815,6 +2813,8 @@ impl HostHeap {
     /// gives nothing is a whole texture staged and copied for nothing.
     const WAITING_A_PASS: usize = 128;
 
+    /// Refresh existing views after an upload grows a host copy or its tiled
+    /// mip range changes. An older notification cannot expose a newer copy.
     pub(crate) fn texture_views_remade(&self) -> usize {
         if self.sampler {
             return 0;
@@ -2824,24 +2824,28 @@ impl HostHeap {
             if !after.is_empty() {
                 let finished = crate::host::submissions().1;
                 let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
-                after.retain(|&(at, start)| {
+                after.retain(|&(at, change)| {
                     if at <= finished {
-                        now.push(start);
+                        now.push(change);
                     }
                     at > finished
                 });
             }
         }
-        let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
-        if starts.is_empty() {
+        let changes = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
+        if changes.is_empty() {
             return 0;
         }
-        let slots: Vec<u32> = {
+        let slots: Vec<(u32, u64)> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
+            let mut slots = Vec::new();
+            for change in changes {
+                slots.extend(placed.slots_at(change.start).into_iter().map(|slot| (slot, change.serial)));
+            }
+            slots
         };
         let mut remade = 0;
-        for slot in slots {
+        for (slot, serial) in slots {
             let _made = self.made.lock(slot);
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
@@ -2849,7 +2853,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            if let Ok(Some(kept)) = make_after_upload(&view, self.at(slot), Some(serial)) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -2917,27 +2921,33 @@ impl HostHeap {
     /// when `list`, which holds the upload of what that view shows, has run:
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
-        self.flip(list, index, handle, key, None);
+    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, upload_serial: Option<u64>) {
+        self.flip(list, index, handle, key, None, upload_serial);
     }
 
     /// Exposes a view backed by a matching upload in an earlier submission.
-    pub(crate) fn texture_slot_after_upload(&self, index: u32, handle: u64, key: u64, submission: u64) {
+    pub(crate) fn texture_slot_after_upload(&self, index: u32, handle: u64, key: u64, upload: (u64, u64), late: bool) {
+        let (submission, serial) = upload;
         if submission <= crate::host::submissions().1 {
-            self.publish_uploaded_slot(index, handle, key);
+            self.publish_uploaded_slot(index, handle, key, Some(serial));
             return;
         }
-        let heap = std::ptr::from_ref(self) as usize;
-        let flip = Flip { after: submission, heap, index, handle, key, late: None, retry: false };
+        if late && !self.show_later(index, handle, key) {
+            return;
+        }
+        let late = late.then(crate::frame::current);
+        let flip = Flip {
+            after: submission, heap: self.id, index, handle, key, late, upload_serial: Some(serial), retry: false,
+        };
         FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
-    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, upload_serial: Option<u64>) {
         if self.show_later(index, handle, key) {
-            self.flip(list, index, handle, key, Some(crate::frame::current()));
+            self.flip(list, index, handle, key, Some(crate::frame::current()), upload_serial);
         }
     }
 
@@ -2986,43 +2996,73 @@ impl HostHeap {
         if !self.show_later(index, handle, key) {
             return;
         }
-        let heap = std::ptr::from_ref(self) as usize;
         #[cfg(feature = "diagnostics")]
         if trace_mip_slot(index) {
-            trace_mip_upload(heap, index, key, "ahead");
+            trace_mip_upload(std::ptr::from_ref(self) as usize, index, key, "ahead");
         }
+        let heap = self.id;
         let late = Some(crate::frame::current());
+        let upload_serial = Some(job.copy_serial());
         job.then(move |uploaded| {
-            let flip = Flip { after: 0, heap, index, handle, key, late, retry: !uploaded };
+            let flip = Flip { after: 0, heap, index, handle, key, late, upload_serial, retry: !uploaded };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
 
-    /// [`HostHeap::mirror`] of a slot whose table a draw read: a texture made
-    /// a moment ago is shown after the draw's list ([`show_after`]; the draw
-    /// reads the table's dynamic slots).
+    /// [`HostHeap::mirror`] of a slot whose table a draw read: indexed readers
+    /// wait for the draw's list to fill the view's mips ([`show_after`]).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
         if show_after()
             && !crate::texture::BAKING.get()
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
             && let Some((view, key)) = self.prepare_texture_slot(index, handle)
-            && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
-            && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
-            && !crate::texture::ahead::there(resource as crate::object::This)
+            && let View::Shader(resource, desc) = placed_texture(&view).unwrap_or(view)
         {
-            return self.texture_slot_show_after(list, index, handle, key);
+            let texture = resource as crate::object::This;
+            if crate::resource::allocation_deferred(texture) {
+                if self.show_later(index, handle, key) {
+                    self.retry_texture_slot(index);
+                }
+                return;
+            }
+            if let Some(copy) = crate::resource::made_copy(texture)
+                && !crate::texture::ahead::there(texture)
+            {
+                // Committed and long-lived pooled textures also need their
+                // first upload before another list can read them by index.
+                let first = desc.as_ref().map_or(0, |desc| crate::resource::first_mip(desc)).max(copy.base);
+                let listed = list.has_texture_upload(copy.serial, first);
+                let held = copy.holds.upload.lock().unwrap_or_else(|e| e.into_inner()).filter(|upload| upload.first <= first);
+                let finished = crate::host::submissions().1;
+                if !listed
+                    && held.is_none_or(|upload| upload.submission > finished)
+                    && crate::texture::title_written(&copy.texture)
+                    && !crate::texture::host_wrote(resource)
+                    && !crate::resource::is_aliased(texture)
+                {
+                    if let Some(upload) = held {
+                        self.texture_slot_after_upload(index, handle, key, (upload.submission, copy.serial), true);
+                    } else if self.show_later(index, handle, key) {
+                        // The table removed this slot from the indexed queue.
+                        // A list without the upload cannot publish this copy.
+                        self.retry_texture_slot(index);
+                    }
+                    return;
+                }
+                if (listed && held.is_none_or(|upload| upload.submission > finished)) || crate::pool::fresh(&copy.texture) {
+                    return self.texture_slot_show_after(list, index, handle, key, Some(copy.serial));
+                }
+            }
         }
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>, upload_serial: Option<u64>) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        let heap = std::ptr::from_ref(self) as usize;
         #[cfg(feature = "diagnostics")]
         if trace_mip_slot(index) {
-            trace_mip_upload(heap, index, key, "list");
+            trace_mip_upload(std::ptr::from_ref(self) as usize, index, key, "list");
         }
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
@@ -3031,7 +3071,7 @@ impl HostHeap {
             pending.push(PendingListFlip {
                 id,
                 origin,
-                flip: Flip { after: 0, heap, index, handle, key, late, retry: false },
+                flip: Flip { after: 0, heap: self.id, index, handle, key, late, upload_serial, retry: false },
             });
             PENDING_LIST_COUNT.store(pending.len(), Release);
         }
@@ -3043,7 +3083,12 @@ impl HostHeap {
         }
         impl Drop for PendingGuard {
             fn drop(&mut self) {
-                remove_pending_list_flip(self.0);
+                if let Some(mut flip) = take_pending_list_flip(self.0) {
+                    // The texture pass already marked this upload as handled.
+                    // Let the owning heap retry the same record on its next pass.
+                    flip.retry = true;
+                    FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+                }
             }
         }
         let guard = PendingGuard(id);
@@ -3063,7 +3108,7 @@ impl HostHeap {
     /// settling in-flight GPU submissions before exposing real textures to a
     /// one-shot decoration bake draw.
     pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
-        let own = std::ptr::from_ref(self) as usize;
+        let own = self.id;
         let finished = crate::host::submissions().1;
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3089,7 +3134,7 @@ impl HostHeap {
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let own = std::ptr::from_ref(self) as usize;
+        let own = self.id;
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
         let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
             pending.drain(..).partition(|p| p.flip.heap == own);
@@ -3126,7 +3171,7 @@ impl HostHeap {
     /// Exposes the real host descriptor for slot `index` after its
     /// upload has completed on the GPU, updating `Spans`/stride tracking
     /// without re-queuing the slot in `TextureQueue`.
-    pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64) -> bool {
+    pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64, serial: Option<u64>) -> bool {
         if index >= self.count || key == 0 {
             return false;
         }
@@ -3142,7 +3187,16 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
+            let kept = match make_after_upload(&view, self.at(index), serial) {
+                Ok(kept) => kept,
+                Err(()) => {
+                    drop(_made);
+                    self.unmake_stale(index, stale);
+                    self.retry_texture_slot(index);
+                    return false;
+                }
+            };
+            if let Some(kept) = kept {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -3157,6 +3211,11 @@ impl HostHeap {
         published
     }
 
+    fn retry_texture_slot(&self, index: u32) {
+        let frame = crate::frame::current();
+        self.queue(super::queue_site::MADE_DUE).changed(index, frame, frame);
+    }
+
     /// Makes the slots whose new view's upload has run
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
@@ -3167,7 +3226,7 @@ impl HostHeap {
             if flips.is_empty() {
                 return 0;
             }
-            let own = std::ptr::from_ref(self) as usize;
+            let own = self.id;
             let (ready, wait): (Vec<Flip>, Vec<Flip>) =
                 flips.drain(..).partition(|f| f.after <= finished && f.heap == own);
             *flips = wait;
@@ -3203,11 +3262,10 @@ impl HostHeap {
             };
             if f.retry {
                 drop(_made);
-                let frame = crate::frame::current();
-                self.queue(super::queue_site::MADE_DUE).changed(f.index, frame, frame);
+                self.retry_texture_slot(f.index);
                 continue;
             }
-            // Its memory went meanwhile: the texture pass finds that.
+            // A draw may have removed this slot from the indexed upload queue.
             if f.late.is_some()
                 && let View::Placed(_, resource, desc) = &view
             {
@@ -3215,10 +3273,17 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    drop(_made);
+                    self.retry_texture_slot(f.index);
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            let Ok(kept) = make_after_upload(&view, self.at(f.index), f.upload_serial) else {
+                drop(_made);
+                self.retry_texture_slot(f.index);
+                continue;
+            };
+            if let Some(kept) = kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 #[cfg(feature = "diagnostics")]
@@ -3234,7 +3299,7 @@ impl HostHeap {
                 self.keep(f.index, kept);
                 #[cfg(feature = "diagnostics")]
                 if let Some(desc) = mip_desc {
-                    tracing::info!(target: "victory_gpu::mip_trace", heap=f.heap, slot=f.index, key=f.key,
+                    tracing::info!(target: "victory_gpu::mip_trace", heap=std::ptr::from_ref(self) as usize, slot=f.index, key=f.key,
                         frame=crate::frame::current(), width=desc.Width, height=desc.Height,
                         mips=desc.MipLevels, after=f.after, finished, "mip published");
                 }
@@ -3647,8 +3712,8 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot. Returns true if a temporary memory shortage delayed it.
-    pub(crate) fn make_at(&self, index: u32, view: &View) -> bool {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+    pub(crate) fn make_at(&self, list: &crate::host::HostList, index: u32, view: &View) -> bool {
+        let kept = make_table_view(list, view, self.at(index), self.twin(index));
         let deferred = kept.is_none() && texture_allocation_deferred(view);
         if kept.is_none() {
             null_for(view, self.at(index));
@@ -3665,7 +3730,7 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    pub(crate) fn make_listed(&self, list: &crate::host::HostList, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3688,7 +3753,7 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let kept = make_table_view(list, &view, views.slot(at), Some(views.slot(at + 1)))?;
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -4220,7 +4285,7 @@ impl HostHeap {
             {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
-                let own = (std::ptr::from_ref(self) as usize, index, key);
+                let own = (self.id, index, key);
                 if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
                     drop(held);
                     self.unmake_stale(index, stale);
@@ -4242,7 +4307,7 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, retry: false };
+                let flip = Flip { after, heap: self.id, index, handle, key, late, upload_serial: None, retry: false };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
@@ -5197,6 +5262,131 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
+/// Bind the copy whose upload filled the requested levels and completed.
+/// A list may run without filling its texture, or the copy may be replaced.
+fn make_after_upload(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, serial: Option<u64>) -> Result<Option<Kept>, ()> {
+    let Some(serial) = serial else {
+        return Ok(make(view, at));
+    };
+    let placed = match view {
+        View::Placed(false, ..) => Some(placed_texture_view(view, false).ok_or(())?),
+        _ => None,
+    };
+    let View::Shader(resource, desc) = placed.as_ref().unwrap_or(view) else {
+        return Ok(None);
+    };
+    let copy = crate::resource::made_copy(*resource as crate::object::This)
+        .filter(|copy| copy.serial == serial).ok_or(())?;
+    let first = desc.as_ref().map_or(0, |desc| crate::resource::first_mip(desc)).max(copy.base);
+    let ready = if let Some(tiled) = &copy.tiled {
+        tiled.first_shown().is_some()
+    } else {
+        copy.upload_finished(first)
+    };
+    if !ready && !copy.gpu_written.load(std::sync::atomic::Ordering::Acquire)
+        && !crate::texture::host_wrote(*resource)
+    {
+        return Err(());
+    }
+    Ok(host().and_then(|host| make_texture_srv(&host.device, *resource, &copy, desc, at)))
+}
+
+/// A fresh dynamic table can track the finer copy's upload while its own
+/// descriptor still reads the same material from resident mip levels.
+fn make_table_view(
+    list: &crate::host::HostList,
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    if matches!(view, View::Placed(false, _, desc) if desc[1] == 4)
+        && crate::resource::held_only()
+        && let Some(View::Shader(resource, desc)) = placed_texture(view)
+    {
+        let texture = resource as crate::object::This;
+        let (copy, is_previous) = if let Some(copy) = crate::resource::host_copy(texture) {
+            match copy.previous_mip() {
+                Some(previous) => (previous, true),
+                None => (copy, false),
+            }
+        } else {
+            crate::resource::mip_after_failed_allocation(texture)?
+        };
+        let kept = make_texture_srv(&host()?.device, resource, &copy, &desc, at)?;
+        if is_previous {
+            let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            list.settle(&copy, read.0 as u32);
+        }
+        return Some(kept);
+    }
+    make_twinned(view, at, twin)
+}
+
+fn make_texture_srv(
+    device: &ID3D12Device,
+    resource: usize,
+    copy: &crate::resource::HostTexture,
+    desc: &Option<[u32; 10]>,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<Kept> {
+    let texture = &copy.texture;
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = resource;
+    // The title's depth-stencil views identify the plane that lighting reads.
+    #[cfg(feature = "diagnostics")]
+    {
+        // SAFETY: a live resource.
+        let own = unsafe { texture.GetDesc() }.Format.0;
+        if matches!(own, 19..=22 | 44..=47) {
+            static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 64 && !seen.contains(&(own, *desc)) {
+                seen.push((own, *desc));
+                tracing::info!(
+                    resource = ?(resource as crate::object::This),
+                    texture_format = own,
+                    view = ?desc,
+                    "shader view of a depth-stencil texture"
+                );
+            }
+        }
+    }
+    let mut desc = desc.as_ref().map(srv_desc);
+    if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+        return None;
+    }
+    // Unmapped levels of a tiled copy read zeros. Start the view at the first
+    // level of this copy that has memory.
+    if let Some(first) = copy.tiled.as_ref().and_then(crate::tiles::Tiled::first_shown)
+        && first > 0
+    {
+        // SAFETY: a live resource.
+        let own = unsafe { texture.GetDesc() };
+        let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: own.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: 5768,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: u32::MAX,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+    }
+    if copy.base > 0
+        && let Some(desc) = &mut desc
+    {
+        from_base(desc, copy.base);
+    }
+    // SAFETY: a live texture and a slot of our heap.
+    unsafe { device.CreateShaderResourceView(texture, desc.as_ref().map(std::ptr::from_ref), at) };
+    Some(Some(texture.clone()))
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -5234,75 +5424,7 @@ fn make_twinned(
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
-                let texture = &copy.texture;
-                // The title's views of textures with a stencil plane, as it
-                // describes them (format, dimension, component mapping, a
-                // pad, then first level, levels, plane): each distinct one
-                // once. They say how its shaders read the stencil plane
-                // (the lighting takes each pixel's material class and its
-                // "inside a room" bit from it).
-                #[cfg(feature = "diagnostics")]
-                {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() }.Format.0;
-                    if matches!(own, 19..=22 | 44..=47) {
-                        static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
-                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                        if seen.len() < 64 && !seen.contains(&(own, *desc)) {
-                            seen.push((own, *desc));
-                            tracing::info!(
-                                ?resource,
-                                texture_format = own,
-                                view = ?desc,
-                                "shader view of a depth-stencil texture"
-                            );
-                        }
-                    }
-                }
-                let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
-                    return None;
-                }
-                // Levels on demand (`crate::tiles`): a texture made level by
-                // level is shown from the first level that is the title's
-                // and has memory, if the title's view starts before it (a
-                // level without memory reads zeros: a black texture). The
-                // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() };
-                    // The texture's own view (the title gave none): all of it.
-                    let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: own.Format,
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                        Shader4ComponentMapping: 5768,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: u32::MAX,
-                                PlaneSlice: 0,
-                                ResourceMinLODClamp: 0.0,
-                            },
-                        },
-                    };
-                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
-                }
-                if copy.base > 0
-                    && let Some(desc) = &mut desc
-                {
-                    from_base(desc, copy.base);
-                }
-                // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
-                };
-                Some(Some(texture.clone()))
+                make_texture_srv(device, resource as usize, &copy, desc, at)
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -5824,6 +5946,10 @@ fn finer_placed_view(old: &View, new: &View) -> bool {
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
+    placed_texture_view(view, true)
+}
+
+fn placed_texture_view(view: &View, request_mip: bool) -> Option<View> {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
         return None;
@@ -5832,8 +5958,13 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let texture = crate::resource::texture_at(address, resource)?;
-    crate::resource::want_level(texture, crate::resource::first_mip(desc));
+    let texture = if request_mip {
+        let texture = crate::resource::texture_at(address, resource)?;
+        crate::resource::want_level(texture, crate::resource::first_mip(desc));
+        texture
+    } else {
+        crate::resource::texture_at_made(address, resource)?
+    };
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
@@ -7395,8 +7526,9 @@ mod tests {
         assert!(crate::resource::host_waits(material), "a texture with a temporary allocation failure must keep waiting");
         assert!(crate::resource::host_copy(material).is_none(), "the failed texture must respect the allocation cooldown");
         assert_eq!(heap.made.get(0), Some(0), "a temporary null view must not make its record current");
+        let list = device.new_list().unwrap();
         let first_table = heap.dynamic(1).unwrap();
-        assert!(heap.make_at(first_table, &view), "a table must report a deferred view");
+        assert!(heap.make_at(&list, first_table, &view), "a table must report a deferred view");
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while crate::residency::upload_refused() && std::time::Instant::now() < deadline {
@@ -7408,11 +7540,10 @@ mod tests {
         let shown = heap.kept_in(0).expect("the same record must replace the null descriptor");
         assert_eq!(shown.as_raw(), copy.texture.as_raw());
         let recovered_table = heap.dynamic(1).unwrap();
-        assert!(!heap.make_at(recovered_table, &view));
+        assert!(!heap.make_at(&list, recovered_table, &view));
         assert!(heap.kept_in(first_table).is_none(), "the table recorded during the failure must not be overwritten");
         assert_eq!(heap.kept_in(recovered_table).unwrap().as_raw(), shown.as_raw());
 
-        let list = device.new_list().unwrap();
         crate::texture::upload(&list, material, &shown);
         crate::list::ensure_state(&list, material, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
         let (back, footprint) = crate::capture::read_back(&device.device, &list.list, &shown).unwrap();
@@ -7595,9 +7726,10 @@ mod tests {
     #[test]
     fn dynamic_slots_populate_and_clear_stride_table() {
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-        let Some(heap) = HostHeap::new(false, 4) else {
+        let (Some(device), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
             return; // no host GPU
         };
+        let list = device.new_list().unwrap();
         let Some((_, _, data)) = heap.strides else {
             panic!("view heap should allocate strides table");
         };
@@ -7624,17 +7756,17 @@ mod tests {
         let s0 = heap.dynamic(4).unwrap();
         // R16G16B16A16_UINT (12): 8 bytes + VIEW_INTEGER
         let u16x4 = placed_typed(true, 12, 64);
-        heap.make_at(s0, &u16x4);
+        heap.make_at(&list, s0, &u16x4);
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
 
         // R16_SINT (59): 2 bytes + VIEW_INTEGER | VIEW_SIGNED
         let s16 = placed_typed(false, 59, 64);
-        heap.make_at(s0 + 1, &s16);
+        heap.make_at(&list, s0 + 1, &s16);
         assert_eq!(read_stride(s0 + 1), 2 | VIEW_INTEGER | VIEW_SIGNED);
 
         // R16G16B16A16_FLOAT (10): 8 bytes, no integer bits
         let f16x4 = placed_typed(true, 10, 64);
-        heap.make_at(s0 + 2, &f16x4);
+        heap.make_at(&list, s0 + 2, &f16x4);
         assert_eq!(read_stride(s0 + 2), 8);
 
         // Clearing / nulling / raw views overwrite stale bits cleanly.
@@ -7649,11 +7781,11 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(&list, 0x1234, rec, s0).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(&list, 0x1234, rec, s0 + 3).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
     }
 }
@@ -7775,7 +7907,7 @@ mod bake_flip_tests {
         assert!(!crate::resource::room(device.video_memory()));
         let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
         let bytes = crate::resource::placed_bytes(&resource).unwrap() as usize;
-        let material = |value| {
+        let material = |bytes, value| {
             // SAFETY: test-owned memory, kept for its placed texture.
             let at = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
             assert!(!at.is_null());
@@ -7783,8 +7915,8 @@ mod bake_flip_tests {
             unsafe { at.cast::<u8>().write_bytes(value, bytes) };
             at as u64
         };
-        let previous = material(0x6b);
-        let new = material(0xa7);
+        let previous = material(bytes, 0x6b);
+        let new = material(bytes, 0xa7);
         let placed = crate::resource::texture_at(previous, &resource).expect("existing material");
         let resident = crate::resource::host_copy(placed).expect("seed texture in the pool");
         let seed = device.new_list().unwrap();
@@ -7806,7 +7938,7 @@ mod bake_flip_tests {
             fn drop(&mut self) { release(self.0); }
         }
         let description = Extended(
-            HeapDesc { kind: VIEWS_KIND, count: 2, flags: SHADER_VISIBLE, nodes: 1 },
+            HeapDesc { kind: VIEWS_KIND, count: 6, flags: SHADER_VISIBLE, nodes: 1 },
             Placement { address: 0, size: 0 },
         );
         let mut raw = std::ptr::null();
@@ -7815,33 +7947,63 @@ mod bake_flip_tests {
         let guest = crate::descriptor::heap(title.0);
         let views = guest.host().expect("host view heap");
         assert_eq!(views.describe_texture_binding(0, &View::Shader(0, None)), "none");
-        for (index, address) in [previous, new].into_iter().enumerate() {
+        let place = |index, address: u64, resource: &[u32; 14], first| {
             let mut srv = [0; 16];
-            (srv[0], srv[1], srv[2], srv[5]) = (28, 4, 5768, 1);
+            (srv[0], srv[1], srv[2], srv[4], srv[5]) = (28, 4, 5768, first, 1);
             (srv[10], srv[11]) = (address as u32, (address >> 32) as u32);
-            crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &srv, guest.handle(index as u32).unwrap());
-        }
+            crate::descriptor::create_placed_srv(std::ptr::null(), resource, &srv, guest.handle(index).unwrap());
+        };
         let shown = |index| views.texture_slot_made_from(index, guest.handle(index).unwrap());
+        let fills = std::env::var_os("VICTORY_FILL_FREE_PIECES").is_some_and(|value| value == "1");
+        let reuses = fills || std::env::var_os("VICTORY_REUSE_RESIDENT_TEXTURES").is_none_or(|value| value == "1");
+        let state = crate::draw::State::default();
+        place(0, previous, &resource, 0);
         assert!(!shown(0) && !shown(1), "the game wrote new slots, not host views");
         let seed_view = crate::descriptor::view(guest.handle(0).unwrap()).unwrap();
-        let state = crate::draw::State::default();
+        let discarded = device.new_list().unwrap();
+        assert!(state.stream_texture_heap_for_test(&discarded, guest));
+        drop(discarded);
+        views.texture_slots_flip();
+        let texel = sample_material_slot(device, views, 0, placed);
+        assert_eq!(texel, if reuses { 0x6b } else { 0 },
+            "the existing upload is usable even when the list that discovered the slot is discarded");
+        eprintln!("resident material sampled through slot 0: {texel} (reuse={reuses})");
+        assert_eq!(shown(0), reuses);
+
+        place(1, new, &resource, 0);
         let upload = device.new_list().unwrap();
         assert!(state.stream_texture_heap_for_test(&upload, guest));
-        assert!(!shown(0) && !shown(1), "pending slots remain unpublished while recording");
+        assert!(!shown(1), "an upload still being recorded must stay hidden");
         upload.close();
         device.execute(&[&upload]);
-        let fills = std::env::var_os("VICTORY_FILL_FREE_PIECES").is_some_and(|value| value == "1");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while (!shown(0) || (fills && !shown(1))) && std::time::Instant::now() < deadline {
+        while fills && !shown(1) && std::time::Instant::now() < deadline {
             views.texture_slots_flip();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(shown(0), "a new slot must expose its unchanged resident texture");
         assert_eq!(shown(1), fills, "a new allocation needs the occupied-block path");
         assert_eq!(crate::pool::memory()[0], block_bytes, "the full-card pass keeps the same pool size");
-        let shown_seed = views.kept_in(0).unwrap();
-        assert_eq!(shown_seed.as_raw(), resident.texture.as_raw());
-        assert!(views.describe_texture_binding(0, &seed_view).starts_with("current "));
+        if reuses {
+            let shown_seed = views.kept_in(0).unwrap();
+            assert_eq!(shown_seed.as_raw(), resident.texture.as_raw());
+            assert!(views.describe_texture_binding(0, &seed_view).starts_with("current "));
+
+            // SAFETY: the seed's guest pages remain mapped and the first upload has finished.
+            unsafe { (previous as *mut u8).write_bytes(0x94, bytes) };
+            place(2, previous, &resource, 0);
+            let update = device.new_list().unwrap();
+            assert!(state.stream_texture_heap_for_test(&update, guest));
+            assert!(!shown(2), "a changed texture stays hidden until its refresh has run");
+            update.close();
+            device.execute(&[&update]);
+            views.texture_slots_flip();
+            assert!(shown(2));
+            assert_eq!(views.kept_in(2).unwrap().as_raw(), resident.texture.as_raw());
+            let texel = sample_material_slot(device, views, 2, placed);
+            assert_eq!(texel, 0x94, "sample the refreshed bytes from the original allocation");
+            eprintln!("refreshed resident material sampled through slot 2: {texel}");
+            assert_eq!(crate::pool::memory()[0], block_bytes);
+        }
         let empty_view = crate::descriptor::view(guest.handle(1).unwrap()).unwrap();
         let neutral = neutral_for(&empty_view, views.at(0)).unwrap();
         views.keep(0, Some(neutral));
@@ -7871,6 +8033,200 @@ mod bake_flip_tests {
                 assert!(device.device.GetDeviceRemovedReason().is_ok());
             }
         }
+
+        if reuses && crate::resource::held_only() {
+            let mut mip_texture = resource;
+            (mip_texture[4], mip_texture[6], mip_texture[7]) = (256, 256, 0x9_0001);
+            let address = material(crate::resource::placed_bytes(&mip_texture).unwrap() as usize, 0xd3);
+            let placed = crate::resource::texture_at(address, &mip_texture).unwrap();
+            let first = 2;
+            crate::resource::want_level(placed, first);
+            let coarse = crate::resource::host_copy(placed).unwrap();
+            assert_eq!(coarse.base, first);
+            let seed = device.new_list().unwrap();
+            crate::texture::upload_from(&seed, placed, first);
+            seed.close();
+            device.execute(&[&seed]);
+            crate::texture::unstage(placed);
+            assert!(crate::texture::unchanged(placed, first));
+
+            let block_bytes = crate::pool::memory()[0];
+            place(3, address, &mip_texture, first);
+            place(4, address, &mip_texture, 0);
+            let upload = device.new_list().unwrap();
+            assert!(state.stream_texture_heap_for_test(&upload, guest));
+            upload.close();
+            device.execute(&[&upload]);
+            views.texture_slots_flip();
+            let texel = sample_material_slot(device, views, 3, placed);
+            eprintln!("resident mip {first} through a new slot at zero budget: {texel}");
+            assert_eq!(texel, 0xd3);
+            assert!(shown(3) && !shown(4), "only the requested mip with a matching allocation is available");
+            assert_eq!(views.kept_in(3).unwrap().as_raw(), coarse.texture.as_raw());
+            assert!(std::sync::Arc::ptr_eq(&coarse, &crate::resource::host_copy(placed).unwrap()));
+            assert_eq!(crate::pool::memory()[0], block_bytes);
+
+            let bytes = crate::resource::placed_bytes_from(&mip_texture, first).unwrap() as usize;
+            let address = material(bytes, 0x59);
+            let placed = crate::resource::texture_at(address, &mip_texture).unwrap();
+            let (_, desc) = crate::resource::texture_memory(placed).unwrap();
+            let layout = crate::resource::texture_layout(&desc).unwrap();
+            let offset = layout.planes[0].layout.offset(first, 0, 0, 0).unwrap() as usize;
+            assert!(offset + 4 <= bytes);
+            // SAFETY: this texel lies in the test's committed backing memory.
+            unsafe { (address as *mut u8).add(offset).write_bytes(0xbc, 4) };
+            assert!(crate::resource::made_copy(placed).is_none());
+            place(5, address, &mip_texture, first);
+            let upload = device.new_list().unwrap();
+            assert!(state.stream_texture_heap_for_test(&upload, guest));
+            assert!(!shown(5), "the first upload must finish before this view is published");
+            upload.close();
+            device.execute(&[&upload]);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while fills && !shown(5) && std::time::Instant::now() < deadline {
+                views.texture_slots_flip();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(shown(5), fills, "the first coarse view needs an occupied pool block at zero budget");
+            let texel = if fills {
+                let copy = crate::resource::made_copy(placed).expect("new coarse host copy");
+                assert!(crate::pool::is_pooled(&copy.texture));
+                // SAFETY: the host copy is kept until after the readback.
+                let desc = unsafe { copy.texture.GetDesc() };
+                assert_eq!((copy.base, desc.Width, desc.Height, desc.MipLevels), (2, 64, 64, 7));
+                assert_eq!(views.kept_in(5).unwrap().as_raw(), copy.texture.as_raw());
+                sample_material_slot(device, views, 5, placed)
+            } else {
+                assert!(crate::resource::made_copy(placed).is_none());
+                sample_material_in_list(device, views, 5, &device.new_list().unwrap())
+            };
+            eprintln!("first mip {first} through a new slot at zero budget: {texel} (pool reuse={fills})");
+            assert_eq!(texel, if fills { 0xbc } else { 0 });
+            assert_eq!(crate::pool::memory()[0], block_bytes);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn sample_material_slot(device: &crate::host::Host, views: &HostHeap, index: u32, placed: crate::object::This) -> u32 {
+        let sample = device.new_list().unwrap();
+        crate::list::ensure_state(&sample, placed, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32);
+        sample_material_in_list(device, views, index, &sample)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn sample_material_in_list(device: &crate::host::Host, views: &HostHeap, index: u32, sample: &crate::host::HostList) -> u32 {
+        use windows::core::s;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+
+        const SOURCE: &str = r#"
+            #define RS "DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), UAV(u0)"
+            Texture2D<float4> material : register(t0);
+            RWByteAddressBuffer output : register(u0);
+            [RootSignature(RS)]
+            [numthreads(1, 1, 1)]
+            void main() { output.Store(0, (uint)round(material.Load(int3(0, 0, 0)).r * 255.0)); }
+        "#;
+        let code = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1")).unwrap();
+        let out = device.uav_buffer(4).unwrap();
+        let back = device.read_back_buffer(4).unwrap();
+        // SAFETY: all resources and the shader-visible heap are kept until the synchronous submission completes.
+        let (root, pipeline): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root = device.device.CreateRootSignature(0, &code).unwrap();
+            let pipeline = device.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap();
+            sample.list.SetDescriptorHeaps(&[Some(views.heap.clone())]);
+            sample.list.SetComputeRootSignature(&root);
+            sample.list.SetPipelineState(&pipeline);
+            sample.list.SetComputeRootDescriptorTable(0, views.gpu_handle(index));
+            sample.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            sample.list.Dispatch(1, 1, 1);
+            sample.list.ResourceBarrier(&[crate::host::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            sample.list.CopyBufferRegion(&back, 0, &out, 0, 4);
+            (root, pipeline)
+        };
+        sample.close();
+        device.execute(&[sample]);
+        drop((root, pipeline));
+        // SAFETY: the fence completed and the readback holds the one copied u32.
+        unsafe {
+            device.device.GetDeviceRemovedReason().unwrap();
+            let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter = factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.device.GetAdapterLuid()).unwrap();
+            let description = adapter.GetDesc1().unwrap();
+            let name = String::from_utf16_lossy(&description.Description);
+            eprintln!("SRV readback adapter: {}", name.trim_end_matches('\0'));
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let texel = mapped.cast::<u32>().read_unaligned();
+            back.Unmap(0, None);
+            texel
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn discarded_list_reschedules_the_material_upload() {
+        use crate::descriptor::{HEAP_IIDS, HeapDesc, Placement, SHADER_VISIBLE, VIEWS_KIND, create_heap, create_placed_srv, release};
+        use crate::object::{S_OK, This};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        if !crate::texture::prelude_uploads() || crate::texture::ahead::on() || !show_after() {
+            return;
+        }
+        let device = host().expect("D3D12 device for the discarded texture upload test");
+        if !crate::resource::room(device.video_memory()) {
+            return;
+        }
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        let bytes = crate::resource::placed_bytes(&resource).unwrap() as usize;
+        // SAFETY: The test owns these committed pages for the lifetime of the placed texture.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>() };
+        assert!(!memory.is_null());
+        unsafe { memory.write_bytes(0xa7, bytes) };
+        let address = memory as u64;
+        let placed = crate::resource::texture_at(address, &resource).unwrap();
+
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+        struct TitleHeap(This);
+        impl Drop for TitleHeap {
+            fn drop(&mut self) {
+                release(self.0);
+            }
+        }
+        let desc = Extended(
+            HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 },
+        );
+        let mut raw = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut raw), S_OK);
+        let title = TitleHeap(raw);
+        let guest = crate::descriptor::heap(title.0);
+        let views = guest.host().unwrap();
+        let index = 0;
+        let handle = guest.handle(index).unwrap();
+        let mut srv = [0; 16];
+        (srv[0], srv[1], srv[2], srv[5]) = (28, 4, 5768, 1);
+        (srv[10], srv[11]) = (address as u32, (address >> 32) as u32);
+        create_placed_srv(std::ptr::null(), &resource, &srv, handle);
+        let state = crate::draw::State::default();
+        let recording = device.new_list().unwrap();
+        assert!(state.stream_texture_heap_for_test(&recording, guest));
+        assert!(!views.texture_slot_made_from(index, handle), "upload has only been recorded");
+        drop(recording);
+
+        let retry = device.new_list().unwrap();
+        assert!(state.stream_texture_heap_for_test(&retry, guest));
+        retry.close();
+        device.execute(&[&retry]);
+        views.texture_slots_flip();
+        let texel = sample_material_slot(device, views, index, placed);
+        eprintln!("material sampled after discarding the first recording: {texel}");
+        assert_eq!(texel, 0xa7);
+        assert!(views.texture_slot_made_from(index, handle));
     }
 
     #[cfg(feature = "diagnostics")]
@@ -7894,18 +8250,26 @@ mod bake_flip_tests {
             VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>()
         };
         assert!(!memory.is_null());
-        // SAFETY: the allocation above committed the entire range.
-        unsafe { memory.write_bytes(0xa7, bytes) };
         let address = memory as u64;
         let placed = crate::resource::texture_at(address, &resource).unwrap();
+        let (_, desc) = crate::resource::texture_memory(placed).unwrap();
+        let layout = crate::resource::texture_layout(&desc).unwrap();
+        let coarse_texel = layout.planes[0].layout.offset(1, 0, 0, 0).unwrap() as usize;
+        assert!(coarse_texel + 4 <= bytes);
+        // SAFETY: the allocation above committed the entire range. Give the
+        // first texel of the coarse mip a different value from the fine mip.
+        unsafe {
+            memory.write_bytes(0xa7, bytes);
+            memory.add(coarse_texel).write_bytes(0x43, 4);
+        }
         let copy = crate::resource::host_copy(placed).unwrap();
         let seed = device.new_list().unwrap();
         crate::texture::upload(&seed, placed, &copy.texture);
         seed.close();
         device.execute(&[&seed]);
         crate::texture::unstage(placed);
-        let uploaded = copy.holds.lock().unwrap().expect("a submitted seed upload");
-        assert_eq!(crate::texture::matching_upload(placed, 0), Some(uploaded.submission));
+        let uploaded = copy.holds.upload.lock().unwrap().expect("a submitted seed upload");
+        assert_eq!(crate::texture::matching_upload(placed, 0), Some((uploaded.submission, copy.serial)));
         assert!(uploaded.submission > 0 && uploaded.submission <= crate::host::submissions().1);
 
         #[repr(C)]
@@ -7917,7 +8281,7 @@ mod bake_flip_tests {
             }
         }
         let description = Extended(
-            HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 1 },
+            HeapDesc { kind: VIEWS_KIND, count: 4, flags: SHADER_VISIBLE, nodes: 1 },
             Placement { address: 0, size: 0 },
         );
         let mut raw = std::ptr::null();
@@ -7933,14 +8297,18 @@ mod bake_flip_tests {
 
         // The seed supplies the real bytes and digest. Use the next submission
         // number in the second case to exercise the pending-publication path.
-        for submission in [uploaded.submission, crate::host::submissions().0 + 1] {
-            let pending = submission > crate::host::submissions().1;
-            *copy.holds.lock().unwrap() = Some(crate::resource::HeldUpload { submission, ..uploaded });
+        let show_after = show_after();
+        for (case, pending) in [false, true].into_iter().enumerate() {
             (srv[4], srv[5]) = (1, 1);
             create_placed_srv(std::ptr::null(), &resource, &srv, handle);
             let coarse = record_key(handle);
             views.mirror(index, handle, true);
             assert_eq!(views.made.get(index), Some(coarse));
+            let texel = sample_material_slot(device, views, index, placed);
+            assert_eq!(texel, 0x43, "the existing view samples the coarse mip");
+
+            let submission = if pending { crate::host::submissions().0 + 1 } else { uploaded.submission };
+            *copy.holds.upload.lock().unwrap() = Some(crate::resource::HeldUpload { submission, ..uploaded });
 
             (srv[4], srv[5]) = (0, 2);
             create_placed_srv(std::ptr::null(), &resource, &srv, handle);
@@ -7949,20 +8317,815 @@ mod bake_flip_tests {
             assert!(views.texture_slot_shows_other(index, handle));
             let frame = crate::frame::current();
             views.queue(super::super::queue_site::MADE_DUE).changed(index, frame, frame);
+            let new_index = (case + 1) as u32;
+            if show_after {
+                create_placed_srv(std::ptr::null(), &resource, &srv, heap.handle(new_index).unwrap());
+                assert_eq!(views.made.get(new_index), Some(0));
+            }
+            let rewritten = (show_after && pending).then(|| heap.handle(3).unwrap());
+            if let Some(handle) = rewritten {
+                create_placed_srv(std::ptr::null(), &resource, &srv, handle);
+            }
 
             let recording = device.new_list().unwrap();
             assert!(crate::draw::State::default().stream_texture_heap_for_test(&recording, heap));
             views.texture_slots_flip();
             assert_eq!(views.made.get(index), Some(if pending { coarse } else { fine }));
+            if show_after && pending {
+                assert_eq!(views.made.get(new_index), Some(0), "keep the empty slot hidden while the upload is in flight");
+            }
             drop(recording);
+            if let Some(handle) = rewritten {
+                (srv[4], srv[5]) = (1, 1);
+                create_placed_srv(std::ptr::null(), &resource, &srv, handle);
+            }
 
-            let uploading = device.new_list().unwrap();
-            uploading.close();
-            device.execute(&[&uploading]);
+            if pending {
+                let uploading = device.new_list().unwrap();
+                uploading.close();
+                device.execute(&[&uploading]);
+            }
             views.texture_slots_flip();
             assert_eq!(views.made.get(index), Some(fine), "publish even if the later recording is dropped");
+            let fine_texel = sample_material_slot(device, views, index, placed);
+            assert_eq!(fine_texel, 0xa7, "the published view samples the fine mip");
+            eprintln!("existing material slot {index}: coarse {texel}, fine {fine_texel} (pending={pending})");
+            if let Some(handle) = rewritten {
+                assert_eq!(views.made.get(3), Some(0), "the old upload must not publish a rewritten slot");
+                let recording = device.new_list().unwrap();
+                assert!(crate::draw::State::default().stream_texture_heap_for_test(&recording, heap));
+                assert!(views.texture_slot_made_from(3, handle));
+                drop(recording);
+                let texel = sample_material_slot(device, views, 3, placed);
+                assert_eq!(texel, 0x43, "the rewritten slot samples its own coarse mip");
+                eprintln!("rewritten material slot 3: coarse {texel}");
+            }
+            if show_after {
+                let texel = sample_material_slot(device, views, new_index, placed);
+                assert_eq!(texel, 0xa7, "an empty slot must expose the matching upload after its fence");
+                eprintln!("normal-budget material sampled through slot {new_index}: {texel} (pending={pending})");
+            }
         }
-        *copy.holds.lock().unwrap() = Some(uploaded);
+        *copy.holds.upload.lock().unwrap() = Some(uploaded);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn matching_mip_upload_cannot_publish_its_unfilled_replacement() {
+        verify_mip_publication(MipUpload::Matching);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn ahead_mip_upload_cannot_publish_its_unfilled_replacement() {
+        if crate::texture::ahead::on() {
+            verify_mip_publication(MipUpload::Ahead);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn listed_mip_upload_cannot_publish_its_unfilled_replacement() {
+        if !crate::texture::ahead::on() {
+            verify_mip_publication(MipUpload::List);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn table_mip_upload_cannot_publish_its_unfilled_replacement() {
+        verify_mip_publication(MipUpload::Table);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn bake_upload_preserves_the_resident_mip_if_guest_pages_disappear() {
+        verify_mip_publication(MipUpload::BakeMissingPages);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn dynamic_table_preserves_the_resident_mip_if_guest_pages_disappear() {
+        verify_mip_publication(MipUpload::DynamicTableMissingPages);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn dynamic_table_preserves_the_resident_mip_if_allocation_is_deferred() {
+        verify_mip_publication(MipUpload::DynamicTableDeferredMip);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn table_upload_retries_after_title_pages_are_remapped() {
+        if tabled_out() {
+            verify_mip_publication(MipUpload::TableRemapped);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn table_view_waits_for_a_deferred_first_upload() {
+        if tabled_out() {
+            verify_mip_publication(MipUpload::TableDeferred);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_material_waits_for_an_upload_with_texels() {
+        verify_mip_publication(MipUpload::EmptyFirstUpload);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn an_incomplete_mip_upgrade_keeps_the_coarse_material() {
+        verify_mip_publication(MipUpload::UpgradeWithMissingPages);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_complete_material_survives_a_sparse_refresh() {
+        verify_mip_publication(MipUpload::RefreshWithMissingPages);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn reused_descriptor_tables_keep_their_constants_and_materials() {
+        use crate::descriptor::{HEAP_IIDS, HeapDesc, Placement, SHADER_VISIBLE, VIEWS_KIND, create_cbv, create_heap, create_placed_srv, release};
+        use crate::draw::{State, TablePlan};
+        use crate::object::{S_OK, This};
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        use windows::core::s;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        const COUNT: u32 = 179;
+        const MATERIAL: u32 = COUNT - 1;
+        const SOURCE: &str = r#"
+            #define RS "DescriptorTable(CBV(b0, flags=DESCRIPTORS_VOLATILE), SRV(t0, offset=178, flags=DESCRIPTORS_VOLATILE)), UAV(u0), RootConstants(num32BitConstants=1, b1)"
+            cbuffer Constants : register(b0) { uint value; };
+            cbuffer OutputIndex : register(b1) { uint index; };
+            Texture2D<float4> material : register(t0);
+            RWByteAddressBuffer output : register(u0);
+            [RootSignature(RS)]
+            [numthreads(1, 1, 1)]
+            void main() { output.Store2(index * 8, uint2(value, round(material.Load(int3(0, 0, 0)).r * 255.0))); }
+        "#;
+        let device = host().expect("D3D12 device for descriptor table readback");
+        let enabled = crate::switch::on("VICTORY_TABLE_DEDUPE") && list_views();
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        let bytes = crate::resource::placed_bytes(&resource).unwrap() as usize;
+        let textures = [73, 191].map(|value| {
+            // SAFETY: the test holds its committed backing pages through the readback.
+            let memory = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>() };
+            assert!(!memory.is_null());
+            // SAFETY: all of the bytes are committed and belong to the test.
+            unsafe { memory.write_bytes(value, bytes) };
+            memory as u64
+        });
+        let constants = [[11u32; 64], [29u32; 64]];
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+        struct TitleHeap(This);
+        impl Drop for TitleHeap {
+            fn drop(&mut self) {
+                release(self.0);
+            }
+        }
+        let desc = Extended(
+            HeapDesc { kind: VIEWS_KIND, count: 3 * COUNT, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 },
+        );
+        let mut raw = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut raw), S_OK);
+        let title = TitleHeap(raw);
+        let heap = crate::descriptor::heap(title.0);
+        let views = heap.host().expect("host descriptor heap");
+        let available = views.free.load(std::sync::atomic::Ordering::Relaxed);
+        let set = |table: u32, variant: usize| {
+            let constant = constants[variant].as_ptr() as u64;
+            create_cbv(std::ptr::null(), &[constant as u32, (constant >> 32) as u32, 256, 0], heap.handle(table * COUNT).unwrap());
+            let texture = textures[variant];
+            let mut srv = [0; 16];
+            (srv[0], srv[1], srv[2], srv[5]) = (28, 4, 5768, 1);
+            (srv[10], srv[11]) = (texture as u32, (texture >> 32) as u32);
+            create_placed_srv(std::ptr::null(), &resource, &srv, heap.handle(table * COUNT + MATERIAL).unwrap());
+        };
+        for table in 0..3 {
+            set(table, 0);
+        }
+        let used = |kind, table_offset_dwords| UsedResource {
+            kind, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0,
+        };
+        let plan = TablePlan::new(&[used(ResourceType::Cbv, 0), used(ResourceType::Srv, MATERIAL * 8)], &[]);
+        let recording = device.new_list().unwrap();
+        let mut state = State::default();
+        state.set_heaps(&[title.0]);
+        let bind = |state: &mut State, table| {
+            state.set_table(true, 0, heap.handle(table * COUNT).unwrap());
+            let offsets = state.tables(&recording, &plan, true);
+            assert_eq!(offsets.len(), 1);
+            assert_ne!(offsets[0].1, u32::MAX);
+            offsets[0].1 / 32
+        };
+        let first = bind(&mut state, 0);
+        let alias = bind(&mut state, 1);
+        assert_eq!(first == alias, enabled);
+        set(1, 1);
+        let rewritten = bind(&mut state, 1);
+        assert_ne!(first, rewritten);
+        recording.changed_something();
+        let later = bind(&mut state, 2);
+        assert_ne!(first, later, "a table after a list change must prepare its own CBV");
+        let allocated = available - views.free.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(allocated, COUNT * if enabled { 3 } else { 4 });
+
+        let code = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1")).unwrap();
+        let out = device.uav_buffer(32).unwrap();
+        let back = device.read_back_buffer(32).unwrap();
+        // SAFETY: all bound objects live through the GPU submission and readback.
+        let (root, pipeline): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root = device.device.CreateRootSignature(0, &code).unwrap();
+            let pipeline = device.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap();
+            recording.list.SetDescriptorHeaps(&[Some(views.heap.clone())]);
+            recording.list.SetComputeRootSignature(&root);
+            recording.list.SetPipelineState(&pipeline);
+            recording.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            for (index, slot) in [first, alias, rewritten, later].into_iter().enumerate() {
+                recording.list.SetComputeRootDescriptorTable(0, views.gpu_handle(slot));
+                recording.list.SetComputeRoot32BitConstant(2, index as u32, 0);
+                recording.list.Dispatch(1, 1, 1);
+            }
+            recording.list.ResourceBarrier(&[crate::host::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            recording.list.CopyBufferRegion(&back, 0, &out, 0, 32);
+            (root, pipeline)
+        };
+        recording.close();
+        device.execute(&[&recording]);
+        drop((recording, root, pipeline));
+        // SAFETY: the GPU copy is complete and the buffer holds eight u32 values.
+        let values = unsafe {
+            device.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let values = mapped.cast::<[u32; 8]>().read_unaligned();
+            back.Unmap(0, None);
+            values
+        };
+        eprintln!("descriptor reuse={enabled}, allocated={allocated}, cbv/srv={values:?}");
+        assert_eq!(values, [11, 73, 11, 73, 29, 191, 11, 73]);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    enum MipUpload {
+        Matching,
+        Ahead,
+        List,
+        Table,
+        TableRemapped,
+        TableDeferred,
+        EmptyFirstUpload,
+        BakeMissingPages,
+        DynamicTableMissingPages,
+        DynamicTableDeferredMip,
+        UpgradeWithMissingPages,
+        RefreshWithMissingPages,
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn verify_mip_publication(source: MipUpload) {
+        use crate::descriptor::{HEAP_IIDS, HeapDesc, Placement, SHADER_VISIBLE, VIEWS_KIND, create_heap, create_placed_srv, release};
+        use crate::object::{S_OK, This};
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+        if (!crate::texture::prelude_uploads() && !matches!(source,
+            MipUpload::EmptyFirstUpload | MipUpload::BakeMissingPages | MipUpload::UpgradeWithMissingPages
+                | MipUpload::RefreshWithMissingPages | MipUpload::DynamicTableMissingPages | MipUpload::DynamicTableDeferredMip))
+            || !show_after() || !crate::resource::held_only()
+        {
+            return;
+        }
+        let device = host().expect("D3D12 device for the texture publication test");
+        if !crate::resource::room(device.video_memory()) {
+            return;
+        }
+        let resource = [3, 0, 0, 0, 256, 0, 256, 0x9_0001, 28, 1, 0, 0x105, 0, 0];
+        let bytes = crate::resource::placed_bytes(&resource).unwrap() as usize;
+        // SAFETY: test backing memory is retained for the registered placed texture.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>() };
+        assert!(!memory.is_null());
+        // SAFETY: the entire range was committed above.
+        unsafe { memory.write_bytes(0xd3, bytes) };
+        let address = memory as u64;
+        let placed = crate::resource::texture_at(address, &resource).unwrap();
+        let first = if matches!(source, MipUpload::RefreshWithMissingPages) { 0 } else { 2 };
+        crate::resource::want_level(placed, first);
+        let coarse = crate::resource::host_copy(placed).unwrap();
+        assert_eq!(coarse.base, first);
+
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+        struct TitleHeap(This);
+        impl Drop for TitleHeap {
+            fn drop(&mut self) {
+                release(self.0);
+            }
+        }
+        let desc = Extended(
+            HeapDesc { kind: VIEWS_KIND, count: 2, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 },
+        );
+        let mut raw = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut raw), S_OK);
+        let title = TitleHeap(raw);
+        let guest = crate::descriptor::heap(title.0);
+        let views = guest.host().unwrap();
+        let handle = guest.handle(0).unwrap();
+        let mut srv = [0; 16];
+        (srv[0], srv[1], srv[2], srv[4], srv[5]) = (28, 4, 5768, first, 1);
+        (srv[10], srv[11]) = (address as u32, (address >> 32) as u32);
+        create_placed_srv(std::ptr::null(), &resource, &srv, handle);
+
+        let state = crate::draw::State::default();
+        if matches!(source, MipUpload::BakeMissingPages | MipUpload::DynamicTableMissingPages | MipUpload::DynamicTableDeferredMip
+            | MipUpload::UpgradeWithMissingPages | MipUpload::RefreshWithMissingPages) {
+            let seed = device.new_list().unwrap();
+            crate::texture::upload_from(&seed, placed, first);
+            seed.close();
+            device.execute(&[&seed]);
+            let (_, key) = views.prepare_texture_slot(0, handle).unwrap();
+            assert!(views.publish_uploaded_slot(0, handle, key, Some(coarse.serial)));
+            let before = sample_material_slot(device, views, 0, placed);
+            assert_eq!(before, 0xd3);
+
+            let (_, coarse_span) = crate::texture::title_span(placed, 2).unwrap();
+            let coarse_bytes = (coarse_span as usize).next_multiple_of(4096);
+            assert!(bytes > coarse_bytes);
+            // SAFETY: the offset stays inside the reserved texture memory.
+            let tail = unsafe { memory.add(coarse_bytes).cast() };
+            let missing = bytes - coarse_bytes;
+
+            if matches!(source, MipUpload::DynamicTableMissingPages | MipUpload::DynamicTableDeferredMip) {
+                use victory_shader::{ResourceType, RootType, UsedResource};
+
+                let entry = UsedResource {
+                    kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0,
+                    lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0,
+                };
+                let constants = UsedResource { kind: ResourceType::Cbv, table_offset_dwords: 8, ..entry };
+                let plan = crate::draw::TablePlan::new(&[entry, constants], &[]);
+                let sample = || {
+                    let recording = device.new_list().unwrap();
+                    let mut draw = crate::draw::State::default();
+                    draw.set_heaps(&[title.0]);
+                    draw.set_table(true, 0, handle);
+                    let bound = draw.tables(&recording, &plan, true);
+                    let [(0, offset)] = &*bound else { panic!("a dynamic descriptor table is required"); };
+                    sample_material_in_list(device, views, offset / 32, &recording)
+                };
+
+                // Set the resident copy to a different state so sampling it
+                // through the fallback also exercises the state transition.
+                let transfer = device.new_list().unwrap();
+                transfer.settle(&coarse, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+                transfer.close();
+                device.execute(&[&transfer]);
+
+                srv[4] = 0;
+                create_placed_srv(std::ptr::null(), &resource, &srv, handle);
+                if matches!(source, MipUpload::DynamicTableDeferredMip) {
+                    // SAFETY: the fine mip pages still belong to this fixture.
+                    unsafe { (tail as *mut u8).write_bytes(0xa7, missing) };
+                    crate::resource::fail_next_texture_allocation(windows::Win32::Foundation::E_OUTOFMEMORY);
+                    let during_deferral = sample();
+                    assert!(crate::resource::allocation_deferred(placed));
+                    assert!(crate::resource::made_copy(placed).is_none());
+                    let indexed = sample_material_slot(device, views, 0, placed);
+                    eprintln!("dynamic table with allocation deferred: coarse={before}, sample={during_deferral}");
+                    eprintln!("indexed slot with allocation deferred: coarse={before}, sample={indexed}");
+                    assert_eq!(during_deferral, before, "the table must still sample the resident mip");
+                    assert_eq!(indexed, before, "the indexed slot must keep the resident mip");
+
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while crate::residency::upload_refused() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    assert!(!crate::residency::upload_refused());
+                    let _ = sample();
+                    let recovered = sample();
+                    eprintln!("dynamic table after the allocation recovers: {recovered}");
+                    assert_eq!(recovered, 0xa7);
+                    views.texture_slots_flip();
+                    let indexed = sample_material_slot(device, views, 0, placed);
+                    eprintln!("indexed slot after the allocation recovers: {indexed}");
+                    assert_eq!(indexed, 0xa7);
+                    return;
+                }
+
+                // SAFETY: these pages are within the test's reservation.
+                assert_ne!(unsafe { VirtualFree(tail, missing, MEM_DECOMMIT) }, 0);
+                let during_gap = sample();
+                eprintln!("dynamic table with missing fine pages: coarse={before}, sample={during_gap}");
+                assert_eq!(during_gap, before, "the table must still sample the resident mip");
+
+                // SAFETY: restore and write the test-owned fine mip pages.
+                unsafe {
+                    assert_eq!(VirtualAlloc(tail, missing, MEM_COMMIT, PAGE_READWRITE), tail);
+                    (tail as *mut u8).write_bytes(0xa7, missing);
+                }
+                let _ = sample(); // This recording brings the fine mip up to date.
+                let recovered = sample();
+                eprintln!("dynamic table after the fine pages return: {recovered}");
+                assert_eq!(recovered, 0xa7);
+                return;
+            }
+
+            let expected = if first > 0 {
+                srv[4] = 0;
+                create_placed_srv(std::ptr::null(), &resource, &srv, handle);
+                let (_, key) = views.prepare_texture_slot(0, handle).unwrap();
+                assert!(views.texture_slot_shows_other(0, handle));
+                crate::resource::want_level(placed, 0);
+                let fine = crate::resource::host_copy(placed).unwrap();
+                assert!(fine.base == 0 && fine.serial != coarse.serial);
+                let recording = device.new_list().unwrap();
+                crate::texture::upload_from(&recording, placed, 0);
+                views.texture_slot_flip(&recording, 0, handle, key, Some(fine.serial));
+
+                // SAFETY: only the finer levels' backing pages are decommitted.
+                assert_ne!(unsafe { VirtualFree(tail, missing, MEM_DECOMMIT) }, 0);
+                if matches!(source, MipUpload::BakeMissingPages) {
+                    state.flush_bake_uploads_for_test(device, views);
+                    let during_bake = sample_material_slot(device, views, 0, placed);
+                    let published = views.texture_slot_made_from(0, handle);
+                    eprintln!("bake with missing fine pages: coarse={before}, sample={during_bake}, published={published}");
+                    assert_eq!(during_bake, before, "the bake must keep the last resident mip");
+                    assert!(!published, "a partial bake upload must not publish the replacement");
+                }
+                recording.close();
+                device.execute(&[&recording]);
+                views.texture_slots_flip();
+                let while_partial = sample_material_slot(device, views, 0, placed);
+                eprintln!("mip upgrade: coarse={before}, fine pages missing={while_partial}");
+                assert_eq!(while_partial, before, "the resident coarse view should stay visible");
+                assert!(!views.texture_slot_made_from(0, handle));
+
+                // SAFETY: recommit the same test reservation and fill it with new texels.
+                unsafe {
+                    assert_eq!(VirtualAlloc(tail, missing, MEM_COMMIT, PAGE_READWRITE), tail);
+                    memory.write_bytes(0xa7, bytes);
+                }
+                let retry = device.new_list().unwrap();
+                assert!(state.stream_texture_heap_for_test(&retry, guest));
+                retry.close();
+                device.execute(&[&retry]);
+                views.texture_slots_flip();
+                let recovered = sample_material_slot(device, views, 0, placed);
+                eprintln!("mip upgrade after the fine pages returned: {recovered}");
+                assert!(views.texture_slot_made_from(0, handle));
+                assert_eq!(recovered, 0xa7);
+                recovered
+            } else {
+                assert!(!coarse.replaces_copy);
+                before
+            };
+
+            let refresh_and_sample = || {
+                // The direct path can first refresh and then upload on the next list.
+                for _ in 0..2 {
+                    let update = device.new_list().unwrap();
+                    crate::texture::upload_from(&update, placed, 0);
+                    update.close();
+                    device.execute(&[&update]);
+                }
+                sample_material_slot(device, views, 0, placed)
+            };
+            for discard_staging in [false, true] {
+                if discard_staging {
+                    crate::texture::unstage(placed);
+                }
+                // SAFETY: these are the same test-owned fine mip pages.
+                assert_ne!(unsafe { VirtualFree(tail, missing, MEM_DECOMMIT) }, 0);
+                let while_missing = refresh_and_sample();
+                eprintln!("published mip: pages missing, staging discarded={discard_staging}: {while_missing}");
+                assert_eq!(while_missing, expected, "missing pages must preserve the previously uploaded mip");
+
+                // SAFETY: the recommitted range now contains valid, all-zero fine texels.
+                assert_eq!(unsafe { VirtualAlloc(tail, missing, MEM_COMMIT, PAGE_READWRITE) }, tail);
+                let returned = refresh_and_sample();
+                eprintln!("published mip: fine pages back with valid zeros: {returned}");
+                assert_eq!(returned, 0, "an update from readable fine pages must still replace the old texels");
+
+                // SAFETY: the fine mip's pages are committed and owned by this test.
+                unsafe { (tail as *mut u8).write_bytes(expected as u8, missing) };
+                assert_eq!(refresh_and_sample(), expected);
+            }
+            return;
+        }
+        if matches!(source, MipUpload::EmptyFirstUpload) {
+            let (_, span) = crate::texture::title_span(placed, 2).unwrap();
+            const PAGE: usize = 4096;
+            assert!(span > PAGE as u64);
+            let (_, key) = views.prepare_texture_slot(0, handle).unwrap();
+            let ahead = crate::texture::ahead::on();
+            let job = ahead.then(|| {
+                let Some(crate::texture::ahead::Taken::New(job)) = crate::texture::ahead::take(placed, 2, u64::MAX) else {
+                    panic!("first upload must be claimed by the copy queue");
+                };
+                views.texture_slot_show_ahead(&job, 0, handle, key);
+                job
+            });
+            let recording = device.new_list().unwrap();
+            if !ahead {
+                crate::texture::upload_from(&recording, placed, 2);
+                views.texture_slot_tabled(0, true);
+                views.mirror_after(&recording, 0, handle);
+            }
+            assert!(!views.texture_slot_made_from(0, handle));
+
+            // Leave only a zero page mapped between recording and submission.
+            // The descriptor still sees mapped memory when its fence finishes.
+            let tail = unsafe {
+                memory.write_bytes(0, PAGE);
+                let tail = memory.add(PAGE).cast();
+                assert_ne!(VirtualFree(tail, bytes - PAGE, MEM_DECOMMIT), 0);
+                tail
+            };
+            recording.close();
+            if let Some(job) = job {
+                crate::texture::ahead::send(&job);
+                assert!(crate::texture::ahead::drain() > 0);
+            } else {
+                device.execute(&[&recording]);
+            }
+            views.texture_slots_flip();
+            let texel = sample_material_slot(device, views, 0, placed);
+            let published = views.texture_slot_made_from(0, handle);
+            let copied_ahead = crate::texture::ahead::there(placed);
+            eprintln!("partly mapped first upload: published={published}, texel={texel}, copied_ahead={copied_ahead}");
+            assert!(!copied_ahead, "an unfilled copy job must retry on the graphics queue");
+            assert!(!published, "a fence alone cannot publish an unfilled texture");
+            assert_eq!(texel, 128);
+
+            // SAFETY: restore the rest of our reservation and fill the complete texture.
+            unsafe {
+                assert_eq!(VirtualAlloc(tail, bytes - PAGE, MEM_COMMIT, PAGE_READWRITE), tail);
+                memory.write_bytes(0xd3, bytes);
+            }
+            let retry = device.new_list().unwrap();
+            assert!(state.stream_texture_heap_for_test(&retry, guest));
+            retry.close();
+            device.execute(&[&retry]);
+            crate::texture::ahead::drain();
+            views.texture_slots_flip();
+            let recovered = sample_material_slot(device, views, 0, placed);
+            eprintln!("first upload after the pages returned: texel={recovered}");
+            assert!(views.texture_slot_made_from(0, handle));
+            assert_eq!(recovered, 0xd3);
+            return;
+        }
+        if matches!(source, MipUpload::TableDeferred) {
+            // The table made a fresh host texture, but its staging request
+            // was deferred. This list can finish without filling that copy.
+            assert!(coarse.holds.upload.lock().unwrap().is_none());
+            let recording = device.new_list().unwrap();
+            views.texture_slot_tabled(0, true);
+            views.mirror_after(&recording, 0, handle);
+            recording.close();
+            device.execute(&[&recording]);
+            views.texture_slots_flip();
+            let published = views.texture_slot_made_from(0, handle);
+            let texel = sample_material_slot(device, views, 0, placed);
+            eprintln!("table without an upload: published={published}, texel={texel}");
+            assert!(!published, "the empty texture must stay hidden");
+            assert_eq!(texel, 128);
+            assert!(views.queue(crate::descriptor::queue_site::MADE_DUE).slots.contains_key(&0));
+
+            let retry = device.new_list().unwrap();
+            assert!(state.stream_texture_heap_for_test(&retry, guest));
+            retry.close();
+            device.execute(&[&retry]);
+            views.texture_slots_flip();
+            let recovered = sample_material_slot(device, views, 0, placed);
+            eprintln!("indexed retry after staging recovers: texel={recovered}");
+            assert!(views.texture_slot_made_from(0, handle));
+            assert_eq!(recovered, 0xd3);
+            return;
+        }
+        let complete_upload: Box<dyn FnOnce()> = match source {
+            MipUpload::Ahead => {
+                // Let the real copy job finish only after the allocation grows.
+                let Some(crate::texture::ahead::Taken::New(job)) = crate::texture::ahead::take(placed, 2, u64::MAX) else {
+                    panic!("coarse mip upload must be claimed by the copy queue");
+                };
+                let (_, key) = views.prepare_texture_slot(0, handle).unwrap();
+                views.texture_slot_show_ahead(&job, 0, handle, key);
+                Box::new(move || {
+                    let (send, recv) = std::sync::mpsc::channel();
+                    job.then(move |uploaded| send.send(uploaded).unwrap());
+                    crate::texture::ahead::send(&job);
+                    assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(20)), Ok(true));
+                })
+            }
+            MipUpload::List => {
+                let recording = device.new_list().unwrap();
+                assert!(state.stream_texture_heap_for_test(&recording, guest));
+                Box::new(move || {
+                    recording.close();
+                    device.execute(&[&recording]);
+                })
+            }
+            MipUpload::Table | MipUpload::TableRemapped => {
+                if crate::pool::on() {
+                    std::thread::sleep(std::time::Duration::from_millis(1050));
+                }
+                assert!(!crate::pool::fresh(&coarse.texture));
+                let recording = device.new_list().unwrap();
+                crate::texture::upload_from(&recording, placed, 2);
+                views.texture_slot_tabled(0, true);
+                views.mirror_after(&recording, 0, handle);
+                let before_submission = sample_material_slot(device, views, 0, placed);
+                eprintln!("indexed material before submitting the table upload: {before_submission}");
+                assert_eq!(before_submission, 128, "indexed readers must keep the neutral texture until the upload runs");
+                Box::new(move || {
+                    recording.close();
+                    device.execute(&[&recording]);
+                })
+            }
+            MipUpload::Matching => {
+                let seed = device.new_list().unwrap();
+                crate::texture::upload_from(&seed, placed, 2);
+                seed.close();
+                device.execute(&[&seed]);
+                crate::texture::unstage(placed);
+
+                // Keep the real upload's digest and model its fence still being in flight.
+                let submission = crate::host::submissions().0 + 1;
+                let uploaded = coarse.holds.upload.lock().unwrap().unwrap();
+                *coarse.holds.upload.lock().unwrap() = Some(crate::resource::HeldUpload { submission, ..uploaded });
+                let recording = device.new_list().unwrap();
+                assert!(state.stream_texture_heap_for_test(&recording, guest));
+                Box::new(move || {
+                    let fence = device.new_list().unwrap();
+                    fence.close();
+                    device.execute(&[&fence]);
+                })
+            }
+            MipUpload::TableDeferred | MipUpload::EmptyFirstUpload | MipUpload::BakeMissingPages | MipUpload::DynamicTableMissingPages
+            | MipUpload::DynamicTableDeferredMip | MipUpload::UpgradeWithMissingPages
+            | MipUpload::RefreshWithMissingPages => unreachable!(),
+        };
+        assert!(!views.texture_slot_made_from(0, handle));
+
+        if matches!(source, MipUpload::TableRemapped) {
+            complete_upload();
+            let queued = || views.queue(crate::descriptor::queue_site::MADE_DUE).slots.contains_key(&0);
+            assert!(!queued(), "the table already took the slot out of the indexed upload queue");
+            // SAFETY: this test owns the reserved pages and the staging copy has completed.
+            assert_ne!(unsafe { VirtualFree(memory.cast(), bytes, MEM_DECOMMIT) }, 0);
+            assert_eq!(views.texture_slots_flip(), 0);
+            assert!(!views.texture_slot_made_from(0, handle));
+            let requeued = queued();
+            assert_eq!(sample_material_slot(device, views, 0, placed), 128);
+            // SAFETY: recommit the same reserved pages before writing new title data.
+            let remapped = unsafe { VirtualAlloc(memory.cast(), bytes, MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            assert_eq!(remapped, memory);
+            // SAFETY: all of the bytes are committed and belong to the test.
+            unsafe { remapped.write_bytes(0xa7, bytes) };
+            let retry = device.new_list().unwrap();
+            state.stream_texture_heap_for_test(&retry, guest);
+            retry.close();
+            device.execute(&[&retry]);
+            views.texture_slots_flip();
+            let texel = sample_material_slot(device, views, 0, placed);
+            eprintln!("indexed material after title pages returned: queued={requeued}, texel={texel}");
+            assert!(requeued, "a flip that cannot publish must leave the live slot queued");
+            assert_eq!(texel, 0xa7);
+            return;
+        }
+
+        // A second view can grow the host allocation before the first view is published.
+        crate::resource::want_level(placed, 0);
+        let fine = crate::resource::host_copy(placed).unwrap();
+        assert_eq!(fine.base, 0);
+        assert_ne!(coarse.serial, fine.serial);
+        assert!(fine.holds.upload.lock().unwrap().is_none());
+        complete_upload();
+        views.texture_slots_flip();
+        let prematurely_published = views.texture_slot_made_from(0, handle);
+        let before_retry = sample_material_slot(device, views, 0, placed);
+        eprintln!("after the old fence: slot published={prematurely_published}, texel={before_retry}");
+        assert!(!prematurely_published, "the fence belongs to the old copy");
+        assert_eq!(before_retry, 128, "the neutral descriptor stays bound until the new copy is filled");
+
+        let retry = device.new_list().unwrap();
+        assert!(state.stream_texture_heap_for_test(&retry, guest));
+        retry.close();
+        device.execute(&[&retry]);
+        views.texture_slots_flip();
+        assert_eq!(views.kept_in(0).unwrap().as_raw(), fine.texture.as_raw());
+        assert!(views.texture_slot_made_from(0, handle));
+        let texel = sample_material_slot(device, views, 0, placed);
+        eprintln!("replacement mip after its own upload: {texel}");
+        assert_eq!(texel, 0xd3);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn mip_remake_waits_for_the_current_copy_to_be_filled() {
+        use crate::descriptor::{HEAP_IIDS, HeapDesc, Placement, SHADER_VISIBLE, VIEWS_KIND, create_heap, create_placed_srv, release};
+        use crate::object::S_OK;
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        if !crate::resource::held_only() || !show_after() {
+            return;
+        }
+        let device = host().expect("D3D12 device for the streamed mip remake test");
+        assert!(crate::resource::room(device.video_memory()), "room for three small textures");
+        let resource = [3, 0, 0, 0, 256, 0, 256, 0x9_0001, 28, 1, 0, 0x105, 0, 0];
+        let bytes = crate::resource::placed_bytes(&resource).unwrap() as usize;
+        // SAFETY: the memory remains valid while the placed texture is registered.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>() };
+        assert!(!memory.is_null());
+        let address = memory as u64;
+        let placed = crate::resource::texture_at(address, &resource).unwrap();
+        // SAFETY: the allocation holds at least `bytes` writable bytes.
+        unsafe { memory.write_bytes(0x5a, bytes) };
+
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+        struct TitleHeap(crate::object::This);
+        impl Drop for TitleHeap {
+            fn drop(&mut self) {
+                release(self.0);
+            }
+        }
+        let desc = Extended(
+            HeapDesc { kind: VIEWS_KIND, count: 1, flags: SHADER_VISIBLE, nodes: 1 },
+            Placement { address: 0, size: 0 },
+        );
+        let mut raw = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut raw), S_OK);
+        let title = TitleHeap(raw);
+        let guest = crate::descriptor::heap(title.0);
+        let views = guest.host().unwrap();
+        let handle = guest.handle(0).unwrap();
+        let mut srv = [0; 16];
+        (srv[0], srv[1], srv[2], srv[4], srv[5]) = (28, 4, 5768, 2, 1);
+        (srv[10], srv[11]) = (address as u32, (address >> 32) as u32);
+        create_placed_srv(std::ptr::null(), &resource, &srv, handle);
+
+        let upload = |first| {
+            let list = device.new_list().unwrap();
+            crate::texture::upload_from(&list, placed, first);
+            list.close();
+            device.execute(&[&list]);
+        };
+        crate::resource::want_level(placed, 2);
+        let coarse = crate::resource::host_copy(placed).unwrap();
+        assert_eq!(coarse.base, 2);
+        upload(2);
+        let (_, key) = views.prepare_texture_slot(0, handle).unwrap();
+        assert!(views.publish_uploaded_slot(0, handle, key, Some(coarse.serial)));
+        assert_eq!(sample_material_slot(device, views, 0, placed), 0x5a);
+
+        // The first upgrade completed, but the texture pass has not consumed its notification yet.
+        crate::resource::want_level(placed, 1);
+        let middle = crate::resource::host_copy(placed).unwrap();
+        assert_eq!(middle.base, 1);
+        upload(1);
+        assert!(!middle.grown.load(std::sync::atomic::Ordering::Acquire));
+        crate::resource::want_level(placed, 0);
+        let fine = crate::resource::host_copy(placed).unwrap();
+        assert_eq!(fine.base, 0);
+        assert_ne!(fine.serial, middle.serial);
+
+        let remade = views.texture_views_remade();
+        let texel = sample_material_slot(device, views, 0, placed);
+        eprintln!("after an older upgrade completes: remade={remade}, texel={texel}");
+        assert_eq!(texel, 0x5a, "the last filled mip must stay visible");
+        assert_eq!(remade, 0);
+        assert_eq!(views.kept_in(0).unwrap().as_raw(), coarse.texture.as_raw());
+
+        // Dropping an upload recording must leave the upgrade due for its next real submission.
+        // SAFETY: no list can still read the backing memory after the submissions above completed.
+        unsafe { memory.write_bytes(0xd3, bytes) };
+        let discarded = device.new_list().unwrap();
+        crate::texture::upload_from(&discarded, placed, 0);
+        drop(discarded);
+        upload(0);
+        assert_eq!(views.texture_views_remade(), 1);
+        assert_eq!(views.kept_in(0).unwrap().as_raw(), fine.texture.as_raw());
+        let texel = sample_material_slot(device, views, 0, placed);
+        eprintln!("after the current upgrade completes: texel={texel}");
+        assert_eq!(texel, 0xd3);
+        assert!(views.texture_slot_made_from(0, handle));
     }
 
     #[test]
@@ -8014,7 +9177,7 @@ mod bake_flip_tests {
         assert!(guest.host.set(Some(host_heap)).is_ok());
         let heap = guest.host().expect("test host heap");
         let list = device.new_list().expect("host list for a deferred flip");
-        let owner = std::ptr::from_ref(heap) as usize;
+        let owner = heap.id;
         let list_address = std::ptr::from_ref(&list) as usize;
         let pending_flip = || {
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8024,20 +9187,20 @@ mod bake_flip_tests {
 
         // A newer guest record with an empty host slot must not inherit the old upload.
         assert_eq!(heap.made.get(index), Some(0));
-        heap.texture_slot_show_after(&list, index, handle, uploaded);
+        heap.texture_slot_show_after(&list, index, handle, uploaded, None);
         assert_eq!(pending_flip(), None);
         {
             let _made = heap.made.lock(index);
             heap.made.set(index, replacement);
             heap.quick_is(index, replacement);
         }
-        heap.texture_slot_show_after(&list, index, handle, uploaded);
+        heap.texture_slot_show_after(&list, index, handle, uploaded, None);
         assert_eq!(heap.made.get(index), Some(replacement));
         assert_eq!(heap.quick[index as usize].load(Ordering::Acquire), replacement);
         assert_eq!(pending_flip(), None);
 
         // An upload that only schedules a flip still belongs to the first key.
-        heap.texture_slot_flip(&list, index, handle, uploaded);
+        heap.texture_slot_flip(&list, index, handle, uploaded, None);
         let (id, key) = pending_flip().expect("pending upload flip");
         assert_eq!(key, uploaded);
         let landed = take_pending_list_flip(id).expect("upload flip");
@@ -8054,7 +9217,9 @@ mod bake_flip_tests {
         let site = crate::descriptor::queue_site::MADE_DUE;
         let frame = crate::frame::current();
         let writes = heap.queue(site).writes;
-        let retry = |key| Flip { after: 0, heap: owner, index, handle, key, late: Some(frame), retry: true };
+        let retry = |key| Flip {
+            after: 0, heap: owner, index, handle, key, late: Some(frame), upload_serial: None, retry: true,
+        };
         FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend([retry(uploaded), retry(replacement)]);
         assert_eq!(heap.texture_slots_flip(), 0);
         assert_eq!(heap.made.get(index), Some(0));
@@ -8065,7 +9230,7 @@ mod bake_flip_tests {
 
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
-        let heap = 0xdead_beefusize;
+        let heap = 0xdead_beefu64;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
@@ -8073,25 +9238,29 @@ mod bake_flip_tests {
             pending.push(PendingListFlip {
                 id: id1,
                 origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1), retry: false },
+                flip: Flip {
+                    after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1), upload_serial: None, retry: false,
+                },
             });
             pending.push(PendingListFlip {
                 id: id2,
                 origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1), retry: false },
+                flip: Flip {
+                    after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1), upload_serial: None, retry: false,
+                },
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         }
         let taken = take_pending_list_flip(id1).expect("id1 should be present");
         assert_eq!(taken.index, 7);
         assert!(take_pending_list_flip(id1).is_none(), "second take must be a no-op");
-        remove_pending_list_flip(id2);
+        assert!(take_pending_list_flip(id2).is_some());
         assert!(take_pending_list_flip(id2).is_none(), "removed entry must be gone");
     }
 
     #[test]
     fn deferred_flip_closure_keeps_pending_entry_alive_until_called_or_dropped() {
-        let heap = 0xcafe_babeusize;
+        let heap = 0xcafe_babeu64;
         let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
@@ -8100,7 +9269,9 @@ mod bake_flip_tests {
                 pending.push(PendingListFlip {
                     id,
                     origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1), retry: false },
+                    flip: Flip {
+                        after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1), upload_serial: None, retry: false,
+                    },
                 });
             }
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
@@ -8113,7 +9284,7 @@ mod bake_flip_tests {
         }
         impl Drop for TestGuard {
             fn drop(&mut self) {
-                remove_pending_list_flip(self.0);
+                let _ = take_pending_list_flip(self.0);
             }
         }
         let make_cb = |id: u64| -> Box<dyn Fn() -> Option<u32> + Send + 'static> {

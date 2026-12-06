@@ -1076,6 +1076,103 @@ mod tests {
         }));
     }
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn gbuffer_list_readback_brackets_both_material_attachments() {
+        use super::*;
+        use crate::object::{This, slot};
+
+        let device = host().expect("D3D12 device for the G-buffer readback test");
+        let folder = tempfile::tempdir().unwrap();
+        let albedo = crate::resource::test_gbuffer_target(true);
+        let emissive = crate::resource::test_gbuffer_target(false);
+        let list = device.new_list().unwrap();
+        let presents = [device.new_list().unwrap(), device.new_list().unwrap()];
+        let mark_present = |list: &HostList, frame| {
+            list.deferred().present_back = Some(
+                crate::capture::PresentBack::record(device, &list.list, folder.path(), frame).unwrap(),
+            );
+            list.close();
+            if late_free_present() {
+                assert_ne!(device.execute_own(list), 0);
+            } else {
+                device.execute(&[list]);
+            }
+        };
+        let rtv = |resource| {
+            let copy = crate::resource::host_copy(resource).unwrap();
+            crate::list::ensure_state(&list, resource, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+            let desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            device.rtv(Some(&copy.texture), Some(&desc))
+        };
+        let (base_view, light_view) = (rtv(albedo), rtv(emissive));
+        // SAFETY: the list holds both resources in the render-target state.
+        unsafe {
+            list.list.ClearRenderTargetView(base_view, &[1.0, 0.0, 0.0, 1.0], None);
+            list.list.ClearRenderTargetView(light_view, &[0.0, 1.0, 0.0, 1.0], None);
+        }
+        list.begin_gbuffer_capture(GBufferListCapture {
+            albedo: Some(albedo as usize), emissive: emissive as usize,
+            folder: folder.path().to_owned(), frame: 42, index: 0,
+        });
+        // SAFETY: the probe restored both render-target states.
+        unsafe {
+            list.list.ClearRenderTargetView(base_view, &[0.0, 0.0, 1.0, 1.0], None);
+            list.list.ClearRenderTargetView(light_view, &[0.0, 0.0, 0.0, 1.0], None);
+        }
+        list.close();
+        mark_present(&presents[0], 41);
+        device.execute(&[&list]);
+        mark_present(&presents[1], 42);
+        settle_for_present();
+        // SAFETY: execute waits for the full list.
+        unsafe { device.device.GetDeviceRemovedReason().unwrap() };
+        let (rect, width, height) = if std::env::var_os("VICTORY_CAPTURE_COLOUR_RECT").as_deref()
+            == Some(std::ffi::OsStr::new("480,200,930,480"))
+        {
+            ("480-200-450x280", 450, 280)
+        } else {
+            ("601-172-371x353", 371, 353)
+        };
+        let read_stamp = |path| {
+            let stamp = std::fs::read_to_string(path).unwrap();
+            let field = |key| stamp.lines().find_map(|line| line.strip_prefix(key))
+                .unwrap().parse::<u64>().unwrap();
+            (field("ticks="), field("frequency="))
+        };
+        let (first_present, frequency) = read_stamp(folder.path().join("present-41.gpu.txt"));
+        let (next_present, next_frequency) = read_stamp(folder.path().join("present-42.gpu.txt"));
+        assert!(first_present > 0 && next_present > first_present);
+        assert_eq!(next_frequency, frequency);
+        let mut texture_ticks = [first_present; 2];
+        for (stage, colour) in [
+            ("mrt0-before", [255, 0, 0, 255]),
+            ("mrt0-after", [0, 0, 255, 255]),
+            ("mrt5-before", [0, 255, 0, 255]),
+            ("mrt5-after", [0, 0, 0, 255]),
+        ] {
+            let file = folder.path().join(format!("scene-42-gbuffer-list-0-{:p}-{stage}-{rect}.rgba8", &list));
+            let image = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            assert_eq!(image.len(), width * height * 4, "{stage}");
+            assert!(image.chunks_exact(4).all(|pixel| pixel == colour), "{stage}");
+            let (ticks, sample_frequency) = read_stamp(file.with_extension("gpu.txt"));
+            assert_eq!(sample_frequency, frequency, "{stage}");
+            let last = &mut texture_ticks[usize::from(stage.starts_with("mrt5"))];
+            assert!(ticks > *last, "{stage}");
+            assert!(ticks < next_present, "{stage}");
+            *last = ticks;
+            eprintln!("{stage}: {colour:?}");
+        }
+        drop(list);
+        for resource in [albedo, emissive] {
+            slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
+        }
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -2456,6 +2553,14 @@ enum Step {
     Placed(place::Placed),
 }
 
+#[cfg(feature = "diagnostics")]
+struct ConstantBack {
+    slot: (usize, u32),
+    source: ID3D12Resource,
+    offset: u64,
+    readback: crate::capture::ColourBack,
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2469,6 +2574,8 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Indexed uploads recorded by other lists, kept through this list's fence.
+    ordered_uploads: Vec<crate::texture::PreludeUpload>,
     /// Title-filled host copies written by this list, and the title address
     /// of a grown copy whose views must be published after this submission.
     texture_writes: Vec<(std::sync::Arc<crate::resource::HostTexture>, Option<u64>)>,
@@ -2492,8 +2599,10 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Textures whose contents the list brings up to date.
+    /// Tagged recording work, tracked for [`HostList::first_use`].
     textures: std::collections::HashSet<usize>,
+    /// First mip covered by a recorded upload or refresh, by host copy serial.
+    texture_uploads: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<AddressHash>>,
     /// The last source copy recorded for each placed host texture, by serial.
     alias_sources: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -2512,9 +2621,13 @@ struct Deferred {
     #[cfg(feature = "diagnostics")]
     colour_backs: Vec<crate::capture::ColourBack>,
     #[cfg(feature = "diagnostics")]
+    constant_backs: Vec<ConstantBack>,
+    #[cfg(feature = "diagnostics")]
+    present_back: Option<crate::capture::PresentBack>,
+    #[cfg(feature = "diagnostics")]
     tile_draw_backs: Vec<crate::capture::TileDrawBack>,
     #[cfg(feature = "diagnostics")]
-    gbuffer_writer: Option<(usize, &'static std::path::Path, u64, u32)>,
+    gbuffer_writer: Option<GBufferListCapture>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -2523,6 +2636,33 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+struct GBufferListCapture {
+    albedo: Option<usize>,
+    emissive: usize,
+    folder: std::path::PathBuf,
+    frame: u64,
+    index: u32,
+}
+
+#[cfg(feature = "diagnostics")]
+impl GBufferListCapture {
+    fn capture(&self, list: &HostList, phase: &str) {
+        use crate::object::This;
+
+        let prefix = format!("gbuffer-list-{}-{list:p}", self.index);
+        let suffix = if let Some(albedo) = self.albedo {
+            list.capture_scene_colour(albedo as This, &self.folder, self.frame, &format!("{prefix}-mrt0-{phase}"));
+            "-mrt5"
+        } else {
+            ""
+        };
+        list.capture_scene_colour(
+            self.emissive as This, &self.folder, self.frame, &format!("{prefix}{suffix}-{phase}"),
+        );
+    }
 }
 
 impl Deferred {
@@ -2881,6 +3021,8 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
+    #[cfg(feature = "diagnostics")]
+    present_back: Option<crate::capture::PresentBack>,
     texture_back_ranges: Vec<(usize, usize)>,
 }
 
@@ -3961,6 +4103,7 @@ mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+pub(crate) mod submission_order;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -4119,12 +4262,20 @@ pub(crate) fn walls_trace() -> bool {
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
     #[cfg(feature = "diagnostics")]
-    for back in &list.deferred().colour_backs {
-        back.save();
-    }
-    #[cfg(feature = "diagnostics")]
-    for back in &list.deferred().tile_draw_backs {
-        back.save();
+    {
+        let mut deferred = list.deferred();
+        for back in &deferred.colour_backs {
+            back.save();
+        }
+        for back in &deferred.constant_backs {
+            back.readback.save();
+        }
+        for back in &deferred.tile_draw_backs {
+            back.save();
+        }
+        if let Some(present) = deferred.present_back.take() {
+            present.save();
+        }
     }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
@@ -5205,6 +5356,10 @@ impl Host {
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(present) = flight.present_back {
+                        present.save();
+                    }
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -5413,7 +5568,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        let _ = self.submit(runs, &[], false, false);
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -5421,7 +5576,7 @@ impl Host {
     /// when invoked from `VICTORY_THIN=1` worker threads. Settles in-flight
     /// GPU work and waits for the upload list's fence before returning.
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
-        let _ = self.submit(&[list], &[], false);
+        let _ = self.submit(&[list], &[], false, false);
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -5463,7 +5618,7 @@ impl Host {
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true)
+            self.submit(&runs, parts, true, true)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -5493,6 +5648,8 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                #[cfg(feature = "diagnostics")]
+                present_back: None,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -5525,9 +5682,11 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
             return 0;
         };
+        #[cfg(feature = "diagnostics")]
+        let present_back = list.deferred().present_back.take();
         let number = sent.number;
         {
             let mut line = line();
@@ -5549,6 +5708,8 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                #[cfg(feature = "diagnostics")]
+                present_back,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -5688,6 +5849,10 @@ impl Host {
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(present) = flight.present_back {
+                            present.save();
+                        }
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
@@ -5761,14 +5926,25 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit<'a>(
+        &'a self, runs: &[&HostList], parts: &[usize], late: bool, title_lists: bool,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
+        // Translation can submit an internal bake while an indexed pass is open.
+        // Wait before taking the lock so that internal work can finish.
+        let ordered = title_lists && !runs.is_empty() && submission_order::enabled();
+        if ordered {
+            submission_order::wait_for_passes();
+        }
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if ordered {
+            submission_order::prepend(runs[0]);
+        }
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -5942,7 +6118,7 @@ impl Host {
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
+            // First uploads are also decided here with prelude uploads off.
             let uploads = list.prelude_uploads(&mut batch);
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
@@ -6596,10 +6772,8 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         {
             let writer = self.deferred().gbuffer_writer.take();
-            if let Some((resource, folder, frame, index)) = writer {
-                self.capture_scene_colour(
-                    resource as crate::object::This, folder, frame, &format!("gbuffer-list-{index}-{self:p}-after"),
-                );
+            if let Some(writer) = writer {
+                writer.capture(self, "after");
             }
         }
         self.twins_to_depth();
@@ -6854,7 +7028,7 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -7220,7 +7394,13 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        #[cfg(feature = "diagnostics")]
+        let deferred = crate::capture::tone_colour_on().then(|| self.deferred());
+        #[cfg(feature = "diagnostics")]
+        let has_constant_backs = deferred.as_ref().is_some_and(|item| !item.constant_backs.is_empty());
+        #[cfg(not(feature = "diagnostics"))]
+        let has_constant_backs = false;
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && !has_constant_backs {
             return None;
         }
         let Some((allocator, list)) = self
@@ -7235,6 +7415,12 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                #[cfg(feature = "diagnostics")]
+                if let Some(deferred) = &deferred {
+                    for back in &deferred.constant_backs {
+                        back.readback.copy_buffer(list, &back.source, back.offset);
+                    }
+                }
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -7779,15 +7965,37 @@ impl HostList {
     }
 
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn capture_buffer_words(&self, view: &crate::descriptor::View, path: std::path::PathBuf) {
+    pub(crate) fn capture_buffer(&self, view: &crate::descriptor::View, bytes: usize, path: std::path::PathBuf) {
         let Some(host) = host() else { return };
-        let Some((shadow, address, bytes)) = crate::descriptor::host::buffer_copy(view) else { return };
-        if bytes >= 16
-            && let Some(back) = crate::capture::ColourBack::record_buffer_words(host, &self.list, &shadow, address, path)
+        let Some((shadow, address, available)) = crate::descriptor::host::buffer_copy(view) else { return };
+        if available >= bytes as u64
+            && let Some(back) = crate::capture::ColourBack::record_buffer(host, &self.list, &shadow, address, bytes, path)
         {
             self.keep(&shadow.buffer);
             self.deferred().colour_backs.push(back);
         }
+    }
+
+    /// Capture a CBV from the same scratch range the descriptor points to.
+    /// The submission can redirect both the descriptor and this readback.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn capture_constant(&self, slot: (usize, u32), path: std::path::PathBuf) -> Option<()> {
+        let (address, len) = self.deferred().copies.iter().rev().find_map(|step| match step {
+            &Step::Fill(dst, _, len, Some(card_steps::FillTo::Slot(heap, index))) if slot == (heap, index) => {
+                Some((dst, len.min(64 << 10)))
+            }
+            _ => None,
+        })?;
+        let (source, offset) = {
+            let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            scratch.chunks.iter().find_map(|(chunk, capacity)| {
+                let offset = address.checked_sub(chunk.data)? as u64;
+                (offset.checked_add(len as u64)? <= *capacity).then(|| (chunk.buffer.clone(), offset))
+            })?
+        };
+        let readback = crate::capture::ColourBack::buffer(host()?, len, path)?;
+        self.deferred().constant_backs.push(ConstantBack { slot, source, offset, readback });
+        Some(())
     }
 
     #[cfg(feature = "diagnostics")]
@@ -7820,23 +8028,38 @@ impl HostList {
     }
 
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn note_gbuffer_writer(&self, resource: crate::object::This) {
+    pub(crate) fn note_gbuffer_writer(&self, albedo: crate::object::This, emissive: crate::object::This) {
+        use crate::capture::GBufferWriters;
+
         let frame = crate::queue::presented() + 1;
-        if !crate::capture::trace_gbuffer_writers(frame) {
-            return;
-        }
+        let Some(mode) = crate::capture::trace_gbuffer_writers(frame) else { return };
         if self.deferred().gbuffer_writer.is_some() {
             return;
         }
-        let Some(copy) = crate::resource::made_copy(resource) else { return };
-        // SAFETY: the copy holds the texture.
-        let desc = unsafe { copy.texture.GetDesc() };
-        if (desc.Width, desc.Height) != (1280, 720) || !matches!(desc.Format.0, 27..=29) {
+        let compatible = |resource| {
+            let Some(copy) = crate::resource::made_copy(resource) else { return false };
+            // SAFETY: the copy holds the texture.
+            let desc = unsafe { copy.texture.GetDesc() };
+            (desc.Width, desc.Height) == (1280, 720) && matches!(desc.Format.0, 27..=29)
+        };
+        if !compatible(emissive) {
             return;
         }
+        let albedo = match mode {
+            GBufferWriters::Emissive => None,
+            GBufferWriters::Materials if albedo != emissive && compatible(albedo) => Some(albedo as usize),
+            GBufferWriters::Materials => return,
+        };
         let Some((folder, index)) = crate::capture::claim_gbuffer_writer() else { return };
-        self.deferred().gbuffer_writer = Some((resource as usize, folder, frame, index));
-        self.capture_scene_colour(resource, folder, frame, &format!("gbuffer-list-{index}-{self:p}-before"));
+        self.begin_gbuffer_capture(GBufferListCapture {
+            albedo, emissive: emissive as usize, folder: folder.clone(), frame, index,
+        });
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn begin_gbuffer_capture(&self, capture: GBufferListCapture) {
+        capture.capture(self, "before");
+        self.deferred().gbuffer_writer = Some(capture);
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -7870,6 +8093,17 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Whether this list already brings this allocation's requested mips up to date.
+    pub(crate) fn has_texture_upload(&self, serial: u64, first: u32) -> bool {
+        self.deferred().texture_uploads.get(&serial).is_some_and(|&covered| covered <= first)
+    }
+
+    pub(crate) fn note_texture_upload(&self, serial: u64, first: u32) {
+        self.deferred().texture_uploads.entry(serial)
+            .and_modify(|covered| *covered = (*covered).min(first))
+            .or_insert(first);
     }
 
     /// Records the alias source independently of any title-memory upload.
@@ -7972,7 +8206,7 @@ impl HostList {
             }
             copy.gpu_written.store(true, Ordering::Release);
             if let Some(address) = *grown && copy.grown.swap(false, Ordering::AcqRel) {
-                crate::descriptor::host::levels_changed_after(address);
+                crate::descriptor::host::levels_changed_after(address, copy.serial);
             }
         }
     }
@@ -7983,13 +8217,17 @@ impl HostList {
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
     fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
-        let waiting = self.deferred().prelude_uploads.clone();
-        if waiting.is_empty() {
+        let (ordered, waiting) = {
+            let deferred = self.deferred();
+            (deferred.ordered_uploads.clone(), deferred.prelude_uploads.clone())
+        };
+        if ordered.is_empty() && waiting.is_empty() {
             return Vec::new();
         }
         batch.refresh_textures();
-        waiting
+        ordered
             .into_iter()
+            .chain(waiting)
             .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
             .collect()
     }
@@ -9730,6 +9968,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         crate::descriptor::host::dynamic_pressure_line();
+        crate::draw::table_dedupe_line(frames);
         crate::texture::light_copy_stats(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
@@ -9818,6 +10057,7 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            submission_order::log();
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest, again] =
@@ -10409,6 +10649,13 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            #[cfg(feature = "diagnostics")]
+            let marked = crate::capture::present_boundary_folder(frame)
+                .and_then(|folder| crate::capture::PresentBack::record(self, list, folder, frame, &back))
+                .is_some_and(|present| {
+                    copy.deferred().present_back = Some(present);
+                    true
+                });
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10421,6 +10668,8 @@ impl Host {
                     0
                 }
             };
+            #[cfg(feature = "diagnostics")]
+            crate::capture::present_boundary_sent(frame, marked);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
