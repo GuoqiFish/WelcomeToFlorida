@@ -45,7 +45,8 @@ const LARP_WORKER_GAME: &str = "WTF_LAUNCHER_LARP_GAME_EXE";
 const MENU_RESTART_REQUEST: &str = "menu-restart.request";
 const STREAMLINE_BIN: &str = r"Streamline\bin\x64";
 const LARP_EXECUTABLE: &str = "larp.exe";
-const LARP_SHADER_REPLACE: &str = "shader-replace-459db139";
+const LARP_SHADER_REPLACE: &str = "shader-replace-c048b3a54c";
+const LARP_FSR_RUNTIME: &str = "fsr-v1.1.6";
 const DLSS_DLLS: &[&str] = &[
     "sl.interposer.dll",
     "sl.common.dll",
@@ -208,6 +209,10 @@ impl Paths {
 
     fn larp_shader_replace(&self) -> PathBuf {
         self.larp_runtime().join(LARP_SHADER_REPLACE)
+    }
+
+    fn larp_fsr_runtime(&self) -> PathBuf {
+        self.larp_runtime().join(LARP_FSR_RUNTIME)
     }
 }
 
@@ -638,7 +643,7 @@ fn run_game(
 
     if settings.fidelityfx {
         report_progress(LaunchUpdate::UsingFidelityFx);
-        let fsr = paths.larp_runtime().join("fsr");
+        let fsr = paths.larp_fsr_runtime();
         let required = [
             "amd_fidelityfx_loader_dx12.dll",
             "amd_fidelityfx_upscaler_dx12.dll",

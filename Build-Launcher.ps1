@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'victory-nvidia/target/wtf-launcher'),
-    [string]$LarpShaderReplaceDirectory = (Join-Path $env:TEMP 'larp-reference/shaders/replace')
+    [string]$LarpRuntimePackageDirectory = (Join-Path $env:LOCALAPPDATA 'WelcomeToFlorida/larp-runtime-source/v1.1.6/bin')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,25 +15,101 @@ $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPat
 $build = Join-Path $output 'build'
 $larpBuild = Join-Path $output 'larp-build'
 $larpRuntime = Join-Path $env:LOCALAPPDATA 'WelcomeToFlorida/larp-runtime'
-$larpShaderReplace = Join-Path $larpRuntime 'shader-replace-459db139'
+$larpShaderReplace = Join-Path $larpRuntime 'shader-replace-c048b3a54c'
+$larpFsrRuntime = Join-Path $larpRuntime 'fsr-v1.1.6'
+$larpPackageDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LarpRuntimePackageDirectory)
+$larpShaderReplaceSource = Join-Path $larpPackageDirectory 'shader-replace'
+$larpFsrSource = Join-Path $larpPackageDirectory 'fsr'
 $nugetPackages = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE '.nuget/packages' }
 $larpAgilityPackage = Join-Path $nugetPackages 'microsoft.direct3d.d3d12/1.620.2'
 $larpAgilitySource = Join-Path $larpAgilityPackage 'build/native/bin/x64'
-$shaderReplaceSourceFiles = @()
 
-if (Test-Path -LiteralPath $larpShaderReplace -PathType Container) {
-    $installedShaderFiles = @(Get-ChildItem -LiteralPath $larpShaderReplace -File -Recurse)
-    if ($installedShaderFiles.Count -eq 0) {
-        throw "The installed Larp shader replacement directory is empty: $larpShaderReplace"
+function Test-LarpRuntimeDirectoryMatches {
+    param(
+        [string]$SourceDirectory,
+        [string]$InstalledDirectory
+    )
+
+    if (!(Test-Path -LiteralPath $SourceDirectory -PathType Container) -or !(Test-Path -LiteralPath $InstalledDirectory -PathType Container)) {
+        return $false
     }
-} elseif (Test-Path -LiteralPath $LarpShaderReplaceDirectory -PathType Container) {
-    $shaderReplaceSourceFiles = @(Get-ChildItem -LiteralPath $LarpShaderReplaceDirectory -File -Recurse)
-    if ($shaderReplaceSourceFiles.Count -eq 0) {
-        throw "The Larp shader replacement source directory is empty: $LarpShaderReplaceDirectory"
+
+    $sourceRoot = [System.IO.Path]::GetFullPath($SourceDirectory).TrimEnd([char[]]@('\', '/'))
+    $sourceFiles = @(Get-ChildItem -LiteralPath $sourceRoot -File -Recurse -Force)
+    $installedFiles = @(Get-ChildItem -LiteralPath $InstalledDirectory -File -Recurse -Force)
+    if ($sourceFiles.Count -eq 0 -or $sourceFiles.Count -ne $installedFiles.Count) {
+        return $false
     }
-} else {
-    throw "Larp shader replacements are missing. Supply -LarpShaderReplaceDirectory or place them at $LarpShaderReplaceDirectory"
+
+    foreach ($sourceFile in $sourceFiles) {
+        $relativePath = $sourceFile.FullName.Substring($sourceRoot.Length).TrimStart([char[]]@('\', '/'))
+        $installedFile = Join-Path $InstalledDirectory $relativePath
+        if (!(Test-Path -LiteralPath $installedFile -PathType Leaf)) {
+            return $false
+        }
+        if ((Get-FileHash -LiteralPath $sourceFile.FullName -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $installedFile -Algorithm SHA256).Hash) {
+            return $false
+        }
+    }
+
+    return $true
 }
+
+function Install-LarpRuntimeDirectory {
+    param(
+        [string]$SourceDirectory,
+        [string]$DestinationDirectory,
+        [string]$Description
+    )
+
+    $sourceFiles = @()
+    if (Test-Path -LiteralPath $SourceDirectory -PathType Container) {
+        $sourceFiles = @(Get-ChildItem -LiteralPath $SourceDirectory -File -Recurse -Force)
+    }
+    if ($sourceFiles.Count -eq 0) {
+        throw "Larp $Description files are missing. Supply a v1.1.6 package bin directory with -LarpRuntimePackageDirectory or install them at $SourceDirectory"
+    }
+    if (Test-LarpRuntimeDirectoryMatches -SourceDirectory $SourceDirectory -InstalledDirectory $DestinationDirectory) {
+        return
+    }
+
+    $parent = Split-Path -Parent $DestinationDirectory
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    $staging = Join-Path $parent ((Split-Path -Leaf $DestinationDirectory) + '-' + [Guid]::NewGuid().ToString('N'))
+    $backup = Join-Path $parent ((Split-Path -Leaf $DestinationDirectory) + '-previous-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $staging | Out-Null
+    try {
+        foreach ($item in Get-ChildItem -LiteralPath $SourceDirectory -Force) {
+            Copy-Item -LiteralPath $item.FullName -Destination $staging -Recurse -Force
+        }
+        if (!(Test-LarpRuntimeDirectoryMatches -SourceDirectory $SourceDirectory -InstalledDirectory $staging)) {
+            throw "The staged Larp $Description directory does not match its v1.1.6 package source."
+        }
+
+        $hadInstalledDirectory = Test-Path -LiteralPath $DestinationDirectory
+        if ($hadInstalledDirectory) {
+            Move-Item -LiteralPath $DestinationDirectory -Destination $backup
+        }
+        try {
+            Move-Item -LiteralPath $staging -Destination $DestinationDirectory
+        } catch {
+            if ($hadInstalledDirectory -and (Test-Path -LiteralPath $backup)) {
+                Move-Item -LiteralPath $backup -Destination $DestinationDirectory
+            }
+            throw
+        }
+        if ($hadInstalledDirectory -and (Test-Path -LiteralPath $backup)) {
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } finally {
+        if (Test-Path -LiteralPath $staging) {
+            Remove-Item -LiteralPath $staging -Recurse -Force
+        }
+    }
+}
+
+Install-LarpRuntimeDirectory -SourceDirectory $larpShaderReplaceSource -DestinationDirectory $larpShaderReplace -Description 'shader replacements'
+Install-LarpRuntimeDirectory -SourceDirectory $larpFsrSource -DestinationDirectory $larpFsrRuntime -Description 'FSR runtime'
 
 $agilityFiles = @('D3D12Core.dll', 'd3d12SDKLayers.dll')
 $missingAgilityFiles = @($agilityFiles | Where-Object { !(Test-Path -LiteralPath (Join-Path $larpAgilitySource $_) -PathType Leaf) })
@@ -94,23 +170,5 @@ foreach ($file in $agilityFiles) {
 }
 Copy-Item -LiteralPath (Join-Path $larpAgilityPackage 'LICENSE.txt') -Destination (Join-Path $output 'Microsoft-Direct3D-12-LICENSE.txt') -Force
 Copy-Item -LiteralPath (Join-Path $larpAgilityPackage 'LICENSE-CODE.txt') -Destination (Join-Path $output 'Microsoft-Direct3D-12-LICENSE-CODE.txt') -Force
-
-if ($shaderReplaceSourceFiles.Count -gt 0) {
-    New-Item -ItemType Directory -Path $larpRuntime -Force | Out-Null
-    $staging = Join-Path $larpRuntime ("shader-replace-459db139-" + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $staging | Out-Null
-    try {
-        Copy-Item -Path (Join-Path $LarpShaderReplaceDirectory '*') -Destination $staging -Recurse
-        $stagedShaderFiles = @(Get-ChildItem -LiteralPath $staging -File -Recurse)
-        if ($stagedShaderFiles.Count -ne $shaderReplaceSourceFiles.Count) {
-            throw "Only $($stagedShaderFiles.Count) of $($shaderReplaceSourceFiles.Count) Larp shader replacement files were staged."
-        }
-        Move-Item -LiteralPath $staging -Destination $larpShaderReplace
-    } finally {
-        if (Test-Path -LiteralPath $staging) {
-            Remove-Item -LiteralPath $staging -Recurse -Force
-        }
-    }
-}
 
 $exe

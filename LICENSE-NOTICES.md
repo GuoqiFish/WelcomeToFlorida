@@ -62,4 +62,4 @@ WelcomeToFlorida 自有的兼容性探针、构建和测试脚本、项目文档
 
 分发 GPL 组件或由其构成的二进制时，请按对应版本的 GPL 提供完整对应源码，
 并保留许可证、版权和第三方声明。
-- victory-nvidia/larp/ is imported from gamingwithhomie/larp at commit 459db1396fe1703265add4bccf81753bbd016c0c and is licensed under GPL-3.0-or-later; see victory-nvidia/larp/LICENSE. The upstream shaders/replace/ directory is excluded from the repository because it contains game-derived replacement shaders. Local runtime copies remain outside the repository.
+- victory-nvidia/larp/ is imported from gamingwithhomie/larp v1.1.6 at commit c048b3a54c9539a79e781dd6c46a09a08603256f and is licensed under GPL-3.0-or-later; see victory-nvidia/larp/LICENSE. The upstream shaders/replace/ directory is excluded from the repository because it contains game-derived replacement shaders. Matching shader replacements and FSR runtime files remain outside the repository in local runtime data.
