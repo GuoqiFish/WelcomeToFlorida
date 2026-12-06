@@ -41,8 +41,14 @@ WelcomeToFlorida 自有的兼容性探针、构建和测试脚本、项目文档
   原位复制的提交顺序修正参考 TrustNo1/Darner 的 8b04e88e，适用 GPL-3.0-or-later。
   并行录制时索引纹理上传与材质缓冲刷新的提交顺序参考 TrustNo1/Darner 的 623f1763，适用 GPL-3.0-or-later。
   同一命令列表内相同描述符表的复用参考 readmet3xt-lab/foxhound 的 8ac66342，适用 GPL-3.0-or-later。
+  每个描述符堆独立接收纹理重映射通知的实现改编自 trustno1-coder/VIctory-NVIDIA 的 6affb2ea（CwWwWwW），
+  上游注明来自 fxceless/victory-fork #1333、Kamil Ojdana 的 Kamiloj9/victory-dlss 2023d5c8b
+  和 PastiiJay/klbf-lab 74315e7，适用 GPL-3.0-or-later。
 - NVIDIA Streamline 和 DLSS 运行时由使用者从 NVIDIA 获取，适用随附的 NVIDIA 许可条款。
   启动时从用户指定的本地目录加载。
+- Larp 启动包中的 Microsoft Direct3D 12 Agility SDK 1.620.2 运行时仅包括
+  `D3D12Core.dll` 和 `d3d12SDKLayers.dll`。随启动包附带 NuGet 包中的
+  `LICENSE.txt` 和 `LICENSE-CODE.txt`。
 - 根目录 Play-3D.cmd 改编自 cool_fox/Play-VIctory.cmd，适用 GPL-3.0-or-later，
   并保留了上游归属和修改说明。
 - vendor/directstorage-1.3.0/ 和
@@ -56,3 +62,4 @@ WelcomeToFlorida 自有的兼容性探针、构建和测试脚本、项目文档
 
 分发 GPL 组件或由其构成的二进制时，请按对应版本的 GPL 提供完整对应源码，
 并保留许可证、版权和第三方声明。
+- victory-nvidia/larp/ is imported from gamingwithhomie/larp at commit 459db1396fe1703265add4bccf81753bbd016c0c and is licensed under GPL-3.0-or-later; see victory-nvidia/larp/LICENSE. The upstream shaders/replace/ directory is excluded from the repository because it contains game-derived replacement shaders. Local runtime copies remain outside the repository.

@@ -1,10 +1,10 @@
 //! Indexed resource passes can finish before a list that will run earlier.
 //! Move their work to the next title submission before it reads those resources.
 
-use std::{collections::BTreeMap, mem};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use std::{collections::BTreeMap, mem};
 
 use super::{HostList, Step, aside::Refresh};
 use crate::texture::PreludeUpload;
@@ -28,7 +28,11 @@ struct Pass<'a, T> {
 impl<T: Default> Queue<T> {
     const fn new(pending: T) -> Self {
         Self {
-            state: Mutex::new(Passes { epoch: 0, open: BTreeMap::new(), pending }),
+            state: Mutex::new(Passes {
+                epoch: 0,
+                open: BTreeMap::new(),
+                pending,
+            }),
             finished: Condvar::new(),
         }
     }
@@ -50,8 +54,15 @@ impl<T: Default> Queue<T> {
         let epoch = state.epoch;
         state.epoch += 1;
         // New passes cannot affect lists that are already translated and ready.
-        let outstanding = |state: &Passes<T>| state.open.first_key_value().is_some_and(|(first, _)| *first <= epoch);
-        let (state, _) = self.finished.wait_timeout_while(state, timeout, |state| outstanding(state))
+        let outstanding = |state: &Passes<T>| {
+            state
+                .open
+                .first_key_value()
+                .is_some_and(|(first, _)| *first <= epoch)
+        };
+        let (state, _) = self
+            .finished
+            .wait_timeout_while(state, timeout, |state| outstanding(state))
             .unwrap_or_else(|e| e.into_inner());
         !outstanding(&state)
     }
@@ -80,7 +91,10 @@ struct Pending {
     uploads: Vec<PreludeUpload>,
 }
 
-static QUEUE: Queue<Pending> = Queue::new(Pending { refreshes: Vec::new(), uploads: Vec::new() });
+static QUEUE: Queue<Pending> = Queue::new(Pending {
+    refreshes: Vec::new(),
+    uploads: Vec::new(),
+});
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 pub(crate) fn enabled() -> bool {
@@ -89,7 +103,9 @@ pub(crate) fn enabled() -> bool {
         let enabled = crate::list::thin::wanted()
             && std::env::var_os("VICTORY_THIN_RESOURCE_ORDER").is_some_and(|value| value == "1");
         if enabled {
-            tracing::info!("indexed texture uploads and heap buffer refreshes follow title submissions");
+            tracing::info!(
+                "indexed texture uploads and heap buffer refreshes follow title submissions"
+            );
         }
         enabled
     })
@@ -100,13 +116,17 @@ pub(crate) struct ResourcePass {
 }
 
 pub(crate) fn begin_pass() -> ResourcePass {
-    ResourcePass { pass: QUEUE.begin() }
+    ResourcePass {
+        pass: QUEUE.begin(),
+    }
 }
 
 impl ResourcePass {
     pub(crate) fn queue_refreshes(self, refreshes: &[Refresh]) {
         if !refreshes.is_empty() {
-            self.pass.queue.update(|pending| pending.refreshes.extend_from_slice(refreshes));
+            self.pass
+                .queue
+                .update(|pending| pending.refreshes.extend_from_slice(refreshes));
         }
     }
 }
@@ -144,7 +164,10 @@ impl Pending {
             (to > from).then(|| Step::Refresh(shadow, from as usize, (to - from) as usize))
         });
         // Include these reads in normal flight and card-copy dependency checks.
-        let textures = self.uploads.iter().map(|upload| Step::Texture(upload.staging()));
+        let textures = self
+            .uploads
+            .iter()
+            .map(|upload| Step::Texture(upload.staging()));
         let mut deferred = list.deferred();
         deferred.copies.splice(0..0, refreshes.chain(textures));
         deferred.ordered_uploads.extend(self.uploads);
@@ -153,8 +176,16 @@ impl Pending {
 
 pub(super) fn log() {
     if enabled() {
-        let [uploads, refreshes, micros, longest, timeouts] = STATS.each_ref().map(|n| n.swap(0, Relaxed));
-        tracing::info!(uploads, refreshes, micros, longest, timeouts, "thin resource submission order");
+        let [uploads, refreshes, micros, longest, timeouts] =
+            STATS.each_ref().map(|n| n.swap(0, Relaxed));
+        tracing::info!(
+            uploads,
+            refreshes,
+            micros,
+            longest,
+            timeouts,
+            "thin resource submission order"
+        );
     }
 }
 
@@ -216,14 +247,22 @@ mod tests {
             let output = host.read_back_buffer(len).unwrap();
             let reader = host.new_list().unwrap();
             // SAFETY: the copy uses live buffers and covers their registered range.
-            unsafe { reader.list.CopyBufferRegion(&output, 0, &shadow.buffer, 0, len) };
+            unsafe {
+                reader
+                    .list
+                    .CopyBufferRegion(&output, 0, &shadow.buffer, 0, len)
+            };
             reader.close();
             let _ = host.submit(&[&reader], &[], false, true);
             // SAFETY: the submission has completed and the buffer contains the copy.
             unsafe {
                 let mut data = std::ptr::null_mut();
                 output.Map(0, None, Some(&mut data)).unwrap();
-                assert!(std::slice::from_raw_parts(data.cast::<u8>(), len as usize).iter().all(|&byte| byte == expected));
+                assert!(
+                    std::slice::from_raw_parts(data.cast::<u8>(), len as usize)
+                        .iter()
+                        .all(|&byte| byte == expected)
+                );
                 output.Unmap(0, None);
             }
         };
@@ -241,8 +280,17 @@ mod tests {
         let adapter = host.adapter.as_ref().unwrap();
         // SAFETY: a query of the test device's adapter.
         let adapter = unsafe { adapter.GetDesc1() }.unwrap();
-        let end = adapter.Description.iter().position(|&c| c == 0).unwrap_or(adapter.Description.len());
-        println!("{} (vendor {:#06x}, order={})", String::from_utf16_lossy(&adapter.Description[..end]), adapter.VendorId, enabled());
+        let end = adapter
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(adapter.Description.len());
+        println!(
+            "{} (vendor {:#06x}, order={})",
+            String::from_utf16_lossy(&adapter.Description[..end]),
+            adapter.VendorId,
+            enabled()
+        );
 
         let title = resource::test_title_texture();
         let (memory, desc) = resource::texture_memory(title).unwrap();
@@ -253,20 +301,31 @@ mod tests {
         // SAFETY: this resource has one subresource and both outputs fit.
         unsafe {
             host.device.GetCopyableFootprints(
-                &copy.texture.GetDesc(), 0, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes),
+                &copy.texture.GetDesc(),
+                0,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut bytes),
             );
         }
         let texels = || D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: each location only borrows a resource kept through execution.
             pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
         };
         let buffer = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as with the texture location, the resource is only borrowed.
             pResource: unsafe { std::mem::transmute_copy(resource) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
         };
 
         let gpu_write = |value, publish| {
@@ -276,7 +335,9 @@ mod tests {
             // SAFETY: upload memory is mapped and the copy fits both resources.
             unsafe {
                 std::ptr::write_bytes(data, value, bytes as usize);
-                writer.list.CopyTextureRegion(&texels(), 0, 0, 0, &buffer(&upload), None);
+                writer
+                    .list
+                    .CopyTextureRegion(&texels(), 0, 0, 0, &buffer(&upload), None);
             }
             if publish {
                 writer.note_texture_write(title, &copy.texture);
@@ -301,7 +362,11 @@ mod tests {
             let reader = host.new_list().unwrap();
             ensure_state(&reader, title, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
             // SAFETY: the reader is open and both copy locations fit their resources.
-            unsafe { reader.list.CopyTextureRegion(&buffer(&out), 0, 0, 0, &texels(), None) };
+            unsafe {
+                reader
+                    .list
+                    .CopyTextureRegion(&buffer(&out), 0, 0, 0, &texels(), None)
+            };
             reader.close();
             let _ = host.submit(&[&reader], &[], false, true);
             // SAFETY: the GPU submission has completed and the buffer holds the footprint.
@@ -309,8 +374,12 @@ mod tests {
                 let mut at = std::ptr::null_mut();
                 out.Map(0, None, Some(&mut at)).unwrap();
                 for row in 0..4 {
-                    let offset = footprint.Offset as usize + row * footprint.Footprint.RowPitch as usize;
-                    assert_eq!(std::slice::from_raw_parts(at.cast::<u8>().add(offset), 16), &[expected; 16]);
+                    let offset =
+                        footprint.Offset as usize + row * footprint.Footprint.RowPitch as usize;
+                    assert_eq!(
+                        std::slice::from_raw_parts(at.cast::<u8>().add(offset), 16),
+                        &[expected; 16]
+                    );
                 }
                 out.Unmap(0, None);
             }

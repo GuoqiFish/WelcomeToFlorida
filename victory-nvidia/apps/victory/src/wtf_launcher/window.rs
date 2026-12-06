@@ -10,8 +10,8 @@ use anyhow::{Context, Result, ensure};
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, HWND, LPARAM, LRESULT, RECT,
-            WPARAM,
+            ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
+            RECT, WPARAM,
         },
         Graphics::Gdi::{
             CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW, DEFAULT_CHARSET,
@@ -59,6 +59,8 @@ use super::maintenance::{clear_shader_cache, import_nvidia_sdk};
 const TITLE: PCWSTR = w!("WelcomeToFlorida");
 const CLASS: PCWSTR = w!("WelcomeToFlorida.Launcher");
 const MUTEX: PCWSTR = w!("Local\\WelcomeToFlorida.Launcher");
+/// Resource id of the logo that `build.rs` embeds from `assets/wtfvi.ico`.
+const ICON: u16 = 1;
 const WIDTH: i32 = 640;
 const MAIN_HEIGHT: i32 = 220;
 const STATUS_TOP: i32 = 153;
@@ -71,6 +73,24 @@ const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 const TIMER: usize = 1;
 const ACTION: u32 = WM_APP + 1;
+
+/// Loads the launcher logo at one of the icon sizes Windows asks the window for.
+fn launcher_icon(module: HINSTANCE, size: i32) -> Result<HICON> {
+    // SAFETY: the logo is compiled into this executable's resources; LR_SHARED keeps the
+    // returned handle valid for the process lifetime, so it is never destroyed.
+    let handle = unsafe {
+        LoadImageW(
+            Some(module),
+            PCWSTR(ICON as usize as *const u16),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED,
+        )
+    }
+    .context("无法加载启动器图标。")?;
+    Ok(HICON(handle.0))
+}
 
 const START: u16 = 100;
 const CONFIGURE: u16 = 101;
@@ -90,7 +110,7 @@ const DIRECTORY_LABELS: [&str; 4] = ["游戏目录", "存档目录", "缓存目�
 const UPSCALER_CHOICES: [(&str, Option<DlssMode>); 3] = [
     ("DLSS Quality (Q)", Some(DlssMode::Quality)),
     ("DLSS Performance (P)", Some(DlssMode::Performance)),
-    ("FidelityFX（游戏原生）", None),
+    ("AMD FSR Quality", None),
 ];
 
 pub(super) fn run(paths: Paths) -> Result<()> {
@@ -432,16 +452,18 @@ impl Window {
                 dwICC: ICC_PROGRESS_CLASS,
             };
             ensure!(InitCommonControlsEx(&controls).as_bool(), "无法初始化 Windows 进度条控件。");
-            let class = WNDCLASSW {
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
                 hInstance: module,
                 lpszClassName: CLASS,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hIcon: LoadIconW(None, IDI_APPLICATION)?,
+                hIcon: launcher_icon(module, GetSystemMetrics(SM_CXICON))?,
+                hIconSm: launcher_icon(module, GetSystemMetrics(SM_CXSMICON))?,
                 hbrBackground: GetSysColorBrush(COLOR_WINDOW),
                 lpfnWndProc: Some(window_proc),
                 ..Default::default()
             };
-            ensure!(RegisterClassW(&class) != 0, Error::from_thread());
+            ensure!(RegisterClassExW(&class) != 0, Error::from_thread());
             let [width, height] = dimensions(MAIN_HEIGHT, dpi)?;
             let x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
             let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 2 - scale(45, dpi)).max(0);

@@ -17,7 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
-use victory_hle::streamline::Mode;
 use windows::{
     Win32::{
         Foundation::HANDLE,
@@ -38,11 +37,15 @@ use windows::{
 
 use crate::play;
 
-const PROFILE: &str = include_str!("../../../scripts/wtf-series-s-dlss.txt");
 const GAME_JOB: windows::core::PCWSTR = w!("Local\\WelcomeToFlorida.Game");
 const GAME_WORKER: &str = "WTF_LAUNCHER_GAME_JOB";
+const LARP_WORKER: &str = "WTF_LAUNCHER_LARP_WORKER";
+const LARP_WORKER_EXE: &str = "WTF_LAUNCHER_LARP_EXE";
+const LARP_WORKER_GAME: &str = "WTF_LAUNCHER_LARP_GAME_EXE";
 const MENU_RESTART_REQUEST: &str = "menu-restart.request";
 const STREAMLINE_BIN: &str = r"Streamline\bin\x64";
+const LARP_EXECUTABLE: &str = "larp.exe";
+const LARP_SHADER_REPLACE: &str = "shader-replace-459db139";
 const DLSS_DLLS: &[&str] = &[
     "sl.interposer.dll",
     "sl.common.dll",
@@ -108,6 +111,40 @@ pub fn join_game_job() -> Result<()> {
     Ok(())
 }
 
+pub fn run_larp_worker() -> Result<()> {
+    ensure!(
+        std::env::var_os(GAME_WORKER).is_some(),
+        "Larp worker must be started by the WelcomeToFlorida launcher."
+    );
+    join_game_job()?;
+    let executable = std::env::var_os(LARP_WORKER_EXE)
+        .map(PathBuf::from)
+        .context("无法取得 Larp 运行时路径。")?;
+    let game = std::env::var_os(LARP_WORKER_GAME)
+        .map(PathBuf::from)
+        .context("无法取得游戏程序路径。")?;
+    let status = Command::new(&executable)
+        .args(["run"])
+        .arg(&game)
+        .args([
+            "--console",
+            "series-s",
+            "--stream-budget",
+            "2500",
+            "--card-budget",
+            "8192",
+            "--execute",
+        ])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status()
+        .with_context(|| format!("启动 Larp 渲染器 {}", executable.display()))?;
+    let code = status
+        .code()
+        .map_or_else(|| status.to_string(), |code| format!("0x{:08X}", code as u32));
+    ensure!(status.success(), "Larp 退出状态 {code}");
+    Ok(())
+}
+
 #[derive(Clone)]
 struct Paths {
     program: PathBuf,
@@ -137,7 +174,7 @@ impl Paths {
         Settings {
             game_dir: self.program.parent().map(Path::to_owned),
             data_dir: Some(self.local.join(r"WTFVI\Data")),
-            cache_dir: Some(self.root().join(r"nvidia\cache")),
+            cache_dir: Some(self.root().join(r"larp\cache")),
             ..Settings::default()
         }
     }
@@ -154,8 +191,23 @@ impl Paths {
         self.root().join("launcher.toml")
     }
 
-    fn menu_file(&self) -> PathBuf {
-        self.root().join("victory-settings.txt")
+    fn larp_executable(&self) -> Result<PathBuf> {
+        let directory = self.program.parent().context("无法判断启动器目录。")?;
+        let executable = directory.join(LARP_EXECUTABLE);
+        ensure!(
+            executable.is_file(),
+            "找不到 Larp 运行时 {}。请使用根目录 Build-Launcher.ps1 构建启动器和 larp.exe。",
+            executable.display()
+        );
+        Ok(executable)
+    }
+
+    fn larp_runtime(&self) -> PathBuf {
+        self.root().join("larp-runtime")
+    }
+
+    fn larp_shader_replace(&self) -> PathBuf {
+        self.larp_runtime().join(LARP_SHADER_REPLACE)
     }
 }
 
@@ -185,21 +237,24 @@ enum FrameGeneration {
 }
 
 impl FrameGeneration {
-    const OPTIONS: [Self; 6] = [Self::Off, Self::X2, Self::X3, Self::X4, Self::X5, Self::X6];
+    const OPTIONS: [Self; 4] = [Self::Off, Self::X2, Self::X3, Self::X4];
 
-    fn multiplier(self) -> Option<&'static str> {
+    fn larp_value(self) -> &'static str {
         match self {
-            Self::Off => None,
-            Self::X2 => Some("2"),
-            Self::X3 => Some("3"),
-            Self::X4 => Some("4"),
-            Self::X5 => Some("5"),
-            Self::X6 => Some("6"),
+            Self::Off | Self::X5 | Self::X6 => "off",
+            Self::X2 => "2x",
+            Self::X3 => "3x",
+            Self::X4 => "4x",
         }
     }
 
     fn label(self) -> String {
-        self.multiplier().map_or_else(|| "关闭".to_owned(), |times| format!("{times}×"))
+        match self.larp_value() {
+            "2x" => "2×".to_owned(),
+            "3x" => "3×".to_owned(),
+            "4x" => "4×".to_owned(),
+            _ => "关闭".to_owned(),
+        }
     }
 }
 
@@ -284,7 +339,7 @@ impl Settings {
 
     fn upscaler_label(&self) -> &'static str {
         match (self.fidelityfx, self.dlss_mode) {
-            (true, _) => "FidelityFX Quality",
+            (true, _) => "FSR Quality",
             (false, DlssMode::Quality) => "DLSS Quality",
             (false, DlssMode::Performance) => "DLSS Performance",
         }
@@ -294,77 +349,33 @@ impl Settings {
         if self.fidelityfx {
             FrameGeneration::Off
         } else {
-            self.frame_generation
+            match self.frame_generation {
+                FrameGeneration::X5 | FrameGeneration::X6 => FrameGeneration::Off,
+                mode => mode,
+            }
         }
     }
 
     fn launch_profile(&self) -> BTreeMap<&'static str, &'static str> {
-        let mut profile: BTreeMap<_, _> = PROFILE
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| line.split_once('='))
-            .collect();
-        // Match the Series S route tested at 720p → 1080p on an 8 GB NVIDIA GPU.
-        // Keep the sampler order identical when preparing and opening its PSO cache.
-        profile.extend([
-            ("VICTORY_SAMPLER_ORDER", "1"),
-            ("VICTORY_CARD_AWAKE", "0"),
-            ("VICTORY_CARD_ACCOUNTING", "1"),
-            ("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "2048"),
-            ("VICTORY_ASK_ONCE_GAP_KB", "8192"),
-            ("VICTORY_PIPELINE_WORKERS", "8"),
-            ("VICTORY_FULLSCREEN", "1"),
-            ("VICTORY_FULLSCREEN_RES", "1920x1080"),
-        ]);
-        let mode = match (self.fidelityfx, self.dlss_mode) {
-            (true, _) => {
-                profile.extend([
-                    ("VICTORY_DLSS", "0"),
-                    ("VICTORY_STREAMLINE_PRESENT", "0"),
-                    ("VICTORY_FSR_PATH", "1"),
-                ]);
-                Mode::Quality
-            }
-            (false, DlssMode::Quality) => Mode::Quality,
-            (false, DlssMode::Performance) => Mode::Performance,
+        let upscaler_scale = match (self.fidelityfx, self.dlss_mode) {
+            (true, _) | (false, DlssMode::Quality) => "0.6666667",
+            (false, DlssMode::Performance) => "0.5",
         };
-        profile.insert("VICTORY_DLSS_MODE", mode.name());
-        if let Some(times) = self.frame_generation().multiplier() {
-            profile.extend([
-                ("VICTORY_FRAMEGEN", "1"),
-                ("VICTORY_FRAMEGEN_X", times),
-                ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
-            ]);
-        }
-        profile
+        BTreeMap::from([
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_D3D12_DRED", "1"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_FRAME_GENERATION", self.frame_generation().larp_value()),
+            ("LARP_KEYBOARD_DRIVING", "0"),
+            ("LARP_LANGUAGE", "zh-CN"),
+            ("LARP_PROMPTS", "xbox"),
+            ("LARP_RESOLUTION", "1920x1080"),
+            ("LARP_UPSCALER", if self.fidelityfx { "fsr" } else { "dlss" }),
+            ("LARP_UPSCALER_SCALE", upscaler_scale),
+        ])
     }
 }
 
-fn menu_overrides(path: &Path, profile: &mut BTreeMap<String, String>) -> Result<()> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("读取 F1 设置文件 {}", path.display()));
-        }
-    };
-    for (name, value) in play::parse_menu(&text) {
-        if name == "VICTORY_MENU_FPS" {
-            if let Ok(fps @ (30 | 60 | 120 | 1000)) = value.parse::<u32>() {
-                let interval = (1_000_000 + fps / 2) / fps;
-                profile.insert("VICTORY_FRAME_INTERVAL_US".to_owned(), interval.to_string());
-                profile.insert(name, value);
-            }
-        } else if victory_hle::is_menu_renderer_setting(&name, &value) {
-            if value.is_empty() {
-                profile.remove(&name);
-            } else {
-                profile.insert(name, value);
-            }
-        }
-    }
-    Ok(())
-}
 
 fn now() -> String {
     play::stamp(
@@ -523,28 +534,25 @@ fn run_game(
     )
     .context("无法写入启动日志。")?;
     let settings = settings.resolved(paths);
-    let menu_file = paths.menu_file();
     let restart_request = session.join(MENU_RESTART_REQUEST);
-    let mut profile: BTreeMap<_, _> = settings
+    let profile: BTreeMap<_, _> = settings
         .launch_profile()
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
-    profile.extend([
-        ("VICTORY_FPS_LINE".to_owned(), "1".to_owned()),
-        ("VICTORY_PANEL".to_owned(), "0".to_owned()),
-        ("VICTORY_MENU_FPS".to_owned(), "30".to_owned()),
-    ]);
+
     let upscaler = settings.upscaler_label();
     let frame_generation = settings.frame_generation();
     writeln!(log, "超分辨率 = {upscaler}").context("无法写入启动日志。")?;
     writeln!(log, "帧生成请求 = {}", frame_generation.label()).context("无法写入启动日志。")?;
-    writeln!(log, "F1 设置文件 = {}", menu_file.display()).context("无法写入启动日志。")?;
-    if let Err(error) = menu_overrides(&menu_file, &mut profile) {
-        writeln!(log, "无法读取 F1 设置，使用启动器预设。{error:#}")
-            .context("无法写入启动日志。")?;
-    }
     let game = settings.game_executable()?;
+    let larp = paths.larp_executable()?;
+    let shader_replace = paths.larp_shader_replace();
+    ensure!(
+        shader_replace.is_dir(),
+        "Larp 替换着色器目录不存在：{}",
+        shader_replace.display()
+    );
     let data = settings.data_dir.as_deref().context("无法判断存档目录。")?;
     let cache = settings
         .cache_dir
@@ -552,10 +560,12 @@ fn run_game(
         .context("无法判断缓存目录。")?;
     writeln!(
         log,
-        "游戏程序 = {}\n存档目录 = {}\n缓存目录 = {}",
+        "渲染器 = {}\n游戏程序 = {}\n存档目录 = {}\n缓存目录 = {}\n替换着色器目录 = {}",
+        larp.display(),
         game.display(),
         data.display(),
-        cache.display()
+        cache.display(),
+        shader_replace.display()
     )
     .context("无法写入启动日志。")?;
     ensure!(
@@ -590,9 +600,6 @@ fn run_game(
 
     let mut command = Command::new(&paths.program);
     command
-        .args(["run"])
-        .arg(&game)
-        .args(["--console", "series-s", "--execute"])
         .current_dir(session)
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::null())
@@ -603,6 +610,7 @@ fn run_game(
         if let Some(upper) = name.to_str().map(str::to_ascii_uppercase)
             && (upper.starts_with("VICTORY_")
                 || upper.starts_with("KELVAROQ_")
+                || upper.starts_with("LARP_")
                 || upper == "RUST_LOG")
         {
             command.env_remove(name);
@@ -614,21 +622,39 @@ fn run_game(
     command
         .envs(profile)
         .env(GAME_WORKER, "1")
+        .env(LARP_WORKER, "1")
+        .env(LARP_WORKER_EXE, &larp)
+        .env(LARP_WORKER_GAME, &game)
         .env("NO_COLOR", "1")
         .env(
-            "VICTORY_GAME_DIR",
+            "LARP_GAME_DIR",
             game.parent().context("游戏程序缺少上级目录")?,
         )
-        .env("VICTORY_DATA_DIR", data)
-        .env("VICTORY_CACHE_DIR", cache)
-        .env("VICTORY_MENU_FILE", &menu_file)
-        .env("VICTORY_MENU_RESTART_FILE", &restart_request)
-        .env("VICTORY_CRASH_LOG", session.join(CRASH_LOG));
+        .env("LARP_DATA_DIR", data)
+        .env("LARP_CACHE_DIR", cache)
+        .env("LARP_SHADER_REPLACE", &shader_replace);
 
     let job = idle_game_job()?;
 
     if settings.fidelityfx {
         report_progress(LaunchUpdate::UsingFidelityFx);
+        let fsr = paths.larp_runtime().join("fsr");
+        let required = [
+            "amd_fidelityfx_loader_dx12.dll",
+            "amd_fidelityfx_upscaler_dx12.dll",
+        ];
+        let missing: Vec<_> = required
+            .iter()
+            .filter(|dll| !fsr.join(dll).is_file())
+            .copied()
+            .collect();
+        ensure!(
+            missing.is_empty(),
+            "Larp FSR 运行时不完整。目录 {} 缺少 {}",
+            fsr.display(),
+            missing.join(", ")
+        );
+        command.env("LARP_FSR_PATH", &fsr);
     } else {
         let streamline = streamline_dir(
             paths,
@@ -637,11 +663,8 @@ fn run_game(
             session,
             &report_progress,
         )?;
-        command
-            .env("VICTORY_STREAMLINE_DIR", &streamline)
-            .env("VICTORY_STREAMLINE_LOG", session)
-            .env("VICTORY_STREAMLINE_LOG_VERBOSE", "0");
-        writeln!(log, "Streamline = {}", streamline.display()).context("无法写入启动日志。")?;
+        command.env("LARP_DLSS_PATH", &streamline);
+        writeln!(log, "DLSS 运行时 = {}", streamline.display()).context("无法写入启动日志。")?;
     }
 
     report_progress(LaunchUpdate::StartingGame);
@@ -649,15 +672,16 @@ fn run_game(
         .spawn()
         .with_context(|| {
             format!(
-                "启动 {}，游戏程序 {}",
+                "启动 WelcomeToFlorida Larp worker {}，Larp {}，游戏程序 {}",
                 paths.program.display(),
+                larp.display(),
                 game.display()
             )
         })
         .context("无法启动游戏进程。")?;
     report_progress(LaunchUpdate::GameStarted);
     let pid = child.id();
-    let _ = writeln!(log, "{} UTC  游戏进程 PID {pid}", now());
+    let _ = writeln!(log, "{} UTC  Larp worker PID {pid}", now());
     let status = child
         .wait()
         .with_context(|| format!("等待游戏进程 PID {pid} 退出"))
@@ -935,7 +959,7 @@ mod tests {
         let defaults = Settings::load(&paths)?.resolved(&paths);
         assert_eq!(defaults.game_dir.as_deref(), paths.program.parent());
         assert_eq!(defaults.data_dir, Some(paths.local.join(r"WTFVI\Data")));
-        assert_eq!(defaults.cache_dir, Some(paths.root().join(r"nvidia\cache")));
+        assert_eq!(defaults.cache_dir, Some(paths.root().join(r"larp\cache")));
         assert!(!defaults.fidelityfx);
         assert_eq!(defaults.dlss_mode, DlssMode::Quality);
         assert_eq!(defaults.frame_generation(), FrameGeneration::Off);
@@ -963,32 +987,25 @@ mod tests {
     fn default_launcher_uses_the_series_s_route_profile() {
         let profile = Settings::default().launch_profile();
         for (name, expected) in [
-            ("VICTORY_DISPLAY_MODE", "1920x1080"),
-            ("VICTORY_FULLSCREEN", "1"),
-            ("VICTORY_FULLSCREEN_RES", "1920x1080"),
-            ("VICTORY_DLSS_MODE", "quality"),
-            ("VICTORY_DLSS", "1"),
-            ("VICTORY_FRAMEGEN", "0"),
-            ("VICTORY_STREAMLINE_PRESENT", "1"),
-            ("VICTORY_BVH_BUILDER", "0"),
-            ("VICTORY_SAMPLER_ORDER", "1"),
-            ("VICTORY_CARD_AWAKE", "0"),
-            ("VICTORY_CARD_ACCOUNTING", "1"),
-            ("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "2048"),
-            ("VICTORY_ASK_ONCE_GAP_KB", "8192"),
-            ("VICTORY_PIPELINE_WORKERS", "8"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_D3D12_DRED", "1"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_FRAME_GENERATION", "off"),
+            ("LARP_KEYBOARD_DRIVING", "0"),
+            ("LARP_LANGUAGE", "zh-CN"),
+            ("LARP_PROMPTS", "xbox"),
+            ("LARP_RESOLUTION", "1920x1080"),
+            ("LARP_UPSCALER", "dlss"),
+            ("LARP_UPSCALER_SCALE", "0.6666667"),
         ] {
             assert_eq!(profile[name], expected, "{name}");
         }
     }
 
     #[test]
-    fn dlss_performance_changes_only_the_dlss_mode() {
+    fn dlss_performance_selects_half_scale() {
         let mut expected = Settings::default().launch_profile();
-        assert_eq!(
-            expected.insert("VICTORY_DLSS_MODE", "performance"),
-            Some("quality"),
-        );
+        assert_eq!(expected.insert("LARP_UPSCALER_SCALE", "0.5"), Some("0.6666667"));
         let settings = Settings {
             dlss_mode: DlssMode::Performance,
             ..Settings::default()
@@ -1006,34 +1023,31 @@ mod tests {
         settings.frame_generation = FrameGeneration::X4;
 
         let profile = settings.launch_profile();
-        assert_eq!(profile["VICTORY_DLSS"], "0");
-        assert_eq!(profile["VICTORY_DLSS_MODE"], "quality");
-        assert_eq!(profile["VICTORY_STREAMLINE_PRESENT"], "0");
-        assert_eq!(profile["VICTORY_FSR_PATH"], "1");
-        assert_eq!(profile["VICTORY_FRAMEGEN"], "0");
-        assert!(!profile.contains_key("VICTORY_FRAMEGEN_X"));
-        assert!(!profile.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+        assert_eq!(profile["LARP_UPSCALER"], "fsr");
+        assert_eq!(profile["LARP_UPSCALER_SCALE"], "0.6666667");
+        assert_eq!(profile["LARP_FRAME_GENERATION"], "off");
         Ok(())
     }
 
     #[test]
-    fn frame_generation_passes_the_selected_multiplier_and_keeps_dlss_pacing() -> Result<()> {
+    fn frame_generation_passes_only_larp_supported_modes() -> Result<()> {
         let defaults = Settings::default().launch_profile();
-        assert_eq!(defaults["VICTORY_FRAMEGEN"], "0");
-        assert!(!defaults.contains_key("VICTORY_FRAMEGEN_X"));
+        assert_eq!(defaults["LARP_FRAME_GENERATION"], "off");
 
-        for (times, expected) in (2..=6).zip(FrameGeneration::OPTIONS.into_iter().skip(1)) {
+        for (times, expected) in (2..=4).zip(FrameGeneration::OPTIONS.into_iter().skip(1)) {
             let settings: Settings = toml::from_str(&format!(
                 "dlss_mode = 'performance'\nframe_generation = '{times}x'"
             ))?;
             assert_eq!(settings.frame_generation(), expected);
             let profile = settings.launch_profile();
-            assert_eq!(profile["VICTORY_FRAMEGEN"], "1");
-            assert_eq!(profile["VICTORY_FRAMEGEN_X"], times.to_string());
-            assert_eq!(profile["VICTORY_TEXTURE_ROOM_PERCENT"], "80");
-            assert_eq!(profile["VICTORY_DLSS_MODE"], "performance");
-            assert_eq!(profile["VICTORY_THIN"], "1");
-            assert_eq!(profile["VICTORY_STREAMLINE_PRESENT"], "1");
+            assert_eq!(profile["LARP_FRAME_GENERATION"], format!("{times}x"));
+            assert_eq!(profile["LARP_UPSCALER_SCALE"], "0.5");
+        }
+        for times in [5, 6] {
+            let settings: Settings =
+                toml::from_str(&format!("frame_generation = '{times}x'"))?;
+            assert_eq!(settings.frame_generation(), FrameGeneration::Off);
+            assert_eq!(settings.launch_profile()["LARP_FRAME_GENERATION"], "off");
         }
         Ok(())
     }
@@ -1055,46 +1069,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn f1_settings_override_renderer_defaults_without_changing_launcher_options() -> Result<()> {
-        let fixture = tempfile::tempdir()?;
-        let path = fixture.path().join("victory-settings.txt");
-        let settings = Settings {
-            dlss_mode: DlssMode::Performance,
-            ..Settings::default()
-        };
-        let mut profile: BTreeMap<_, _> = settings
-            .launch_profile()
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect();
-        let defaults = profile.clone();
-        menu_overrides(&path, &mut profile)?;
-        assert_eq!(profile, defaults);
-        fs::write(&path, "\
-            VICTORY_FPS_LINE=0\n\
-            VICTORY_AMBIENT=0.5\n\
-            VICTORY_AMBIENT=1\n\
-            VICTORY_AMBIENT_SPECULAR=\n\
-            VICTORY_MENU_FPS=60\n\
-            VICTORY_MENU_FPS=0\n\
-            VICTORY_DLSS_MODE=quality\n\
-            VICTORY_MENU_DLSS=off\n\
-            VICTORY_MENU_CONSOLE=series-x\n\
-            VICTORY_FRAMEGEN=1\n\
-            VICTORY_DATA_DIR=bad-path\n")?;
-        menu_overrides(&path, &mut profile)?;
-        assert_eq!(profile["VICTORY_FPS_LINE"], "0");
-        assert_eq!(profile["VICTORY_AMBIENT"], "1");
-        assert!(!profile.contains_key("VICTORY_AMBIENT_SPECULAR"));
-        assert_eq!(profile["VICTORY_MENU_FPS"], "60");
-        assert_eq!(profile["VICTORY_FRAME_INTERVAL_US"], "16667");
-        assert_eq!(profile["VICTORY_DLSS_MODE"], "performance");
-        assert_eq!(profile["VICTORY_FRAMEGEN"], "0");
-        assert!(!profile.contains_key("VICTORY_MENU_CONSOLE"));
-        assert!(!profile.contains_key("VICTORY_DATA_DIR"));
-        Ok(())
-    }
 
     #[test]
     fn diagnostics_zip_contains_only_session_logs() -> Result<()> {

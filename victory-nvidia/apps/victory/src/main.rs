@@ -214,6 +214,10 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
+    #[cfg(all(windows, feature = "wtf-launcher"))]
+    if std::env::var_os("WTF_LAUNCHER_LARP_WORKER").is_some() {
+        return wtf_launcher::run_larp_worker();
+    }
     // The standalone Windows build opens its launcher when double-clicked.
     let bare = std::env::args_os().len() == 1;
     #[cfg(all(windows, feature = "wtf-launcher"))]

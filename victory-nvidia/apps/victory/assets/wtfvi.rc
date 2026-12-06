@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Unlicense
+// Launcher resources. build.rs compiles this file and links the result into
+// WelcomeToFlorida.exe, so Explorer, the title bar and the taskbar all use the
+// project logo (wtfvi_logo.png, converted to wtfvi.ico by make_icon.py).
+1 ICON "wtfvi.ico"

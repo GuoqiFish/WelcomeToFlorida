@@ -1086,11 +1086,20 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let albedo = crate::resource::test_gbuffer_target(true);
         let emissive = crate::resource::test_gbuffer_target(false);
+        let back = crate::resource::test_gbuffer_target(false);
+        let back_copy = crate::resource::host_copy(back).unwrap();
         let list = device.new_list().unwrap();
         let presents = [device.new_list().unwrap(), device.new_list().unwrap()];
         let mark_present = |list: &HostList, frame| {
             list.deferred().present_back = Some(
-                crate::capture::PresentBack::record(device, &list.list, folder.path(), frame).unwrap(),
+                crate::capture::PresentBack::record(
+                    device,
+                    &list.list,
+                    folder.path(),
+                    frame,
+                    &back_copy.texture,
+                )
+                .unwrap(),
             );
             list.close();
             if late_free_present() {
@@ -1168,7 +1177,7 @@ mod tests {
             eprintln!("{stage}: {colour:?}");
         }
         drop(list);
-        for resource in [albedo, emissive] {
+        for resource in [albedo, emissive, back] {
             slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
         }
     }
@@ -10071,8 +10080,8 @@ impl Meter {
                      the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                      as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                      {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
-                     {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
-                     {} made slots found unmapped and made null",
+                     {} ranges of memory mapped, unmapped or written under texture views ({} evicted from history), {} slots made due by them, \
+                     {} made slots found unmapped and made null, {} heap rescans after eviction",
                     crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
@@ -10080,7 +10089,8 @@ impl Meter {
                     crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                    crate::descriptor::host::STALE[4].load(Ordering::Relaxed),
+                    crate::descriptor::host::STALE[5].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line]) =
